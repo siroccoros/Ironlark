@@ -1,0 +1,24 @@
+# EKF3 Source Set 2 (GPS-denied interior): External Navigation for horizontal pose + yaw,
+# keeping the onboard barometer for altitude (consistent with SRC1, immune to LiDAR vertical FOV gaps).
+EK3_SRC2_POSXY 6
+EK3_SRC2_VELXY 0
+EK3_SRC2_POSZ 1
+EK3_SRC2_VELZ 0
+EK3_SRC2_YAW 6
+
+# MAVLink External Navigation (VISION_POSITION_ESTIMATE).
+# Our native flight_bridge enables LiDAR at t=0 so scans are captured on the exact timestamp (0 ms staleness);
+# only ~10 ms transport + sub-ms C++ LIO processing delay remains.
+VISO_TYPE 1
+VISO_DELAY_MS 5
+VISO_POS_M_NSE 0.16
+VISO_YAW_M_NSE 0.20
+
+# GUIDED position+velocity+acceleration setpoints: the trajectory supplies the velocity and acceleration
+# feed-forward; these bound only the position controller's correction toward it (ModeGuided pva control).
+WP_SPD 1.3
+WP_SPD_UP 1.35
+WP_SPD_DN 1.4
+WP_ACC 0.85
+WP_JERK 1.4
+ATC_ANGLE_MAX 25

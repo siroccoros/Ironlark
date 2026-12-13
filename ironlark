@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+"""Ironlark CLI: native zero-Docker setup, doctor, simulated flights/missions, recording, replay, and verification."""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from worlds import generate, textures  # noqa: E402
+
+CACHE = ROOT / ".cache"
+ARDUPILOT_DIR = CACHE / "ardupilot"
+ARDUCOPTER = ARDUPILOT_DIR / "arducopter"
+COMMIT = "dbe792162d06cab66c3475fd5556bf7a120f119e"
+WEBOTS_REPO = "https://github.com/siroccoros/ironlark-webots.git"
+WEBOTS_BRANCH = "main"
+
+
+def call(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def venv_python():
+    return ROOT / ".venv/bin/python"
+
+
+def webots_home():
+    override = os.environ.get("WEBOTS_HOME")
+    if override:
+        home = Path(override).resolve()
+        if not (home / "webots").is_file():
+            raise RuntimeError(f"WEBOTS_HOME points to an invalid Webots install: {home}")
+        return home
+    for candidate in (ROOT.parent / "ironlark-webots", CACHE / "ironlark-webots", ROOT / "webots"):
+        resolved = candidate.resolve()
+        if (resolved / "webots").is_file():
+            return resolved
+    return (CACHE / "ironlark-webots").resolve()
+
+
+def is_ironlark_webots(home):
+    return (home / "tools/build.py").is_file()
+
+
+def sitl_ready():
+    stamp_path = ARDUPILOT_DIR / "build-stamp.json"
+    if not (ARDUCOPTER.is_file() and os.access(ARDUCOPTER, os.X_OK) and stamp_path.is_file()):
+        return False
+    if not (ARDUPILOT_DIR / "default_params/copter.parm").is_file():
+        return False
+    try:
+        stamp = json.loads(stamp_path.read_text())
+    except ValueError:
+        return False
+    patch_sha = hashlib.sha256((ROOT / "config/ardupilot-webots-clock.patch").read_bytes()).hexdigest()
+    return stamp.get("commit") == COMMIT and stamp.get("patch_sha256") == patch_sha
+
+
+def sitl_id():
+    stamp = json.loads((ARDUPILOT_DIR / "build-stamp.json").read_text())
+    return "native:" + stamp["binary_sha256"]
+
+
+def native_autonomy_ready():
+    return (
+        (ROOT / "autonomy/ironlark-autonomy").is_file()
+        and os.access(ROOT / "autonomy/ironlark-autonomy", os.X_OK)
+        and (ROOT / "tools/ilbag").is_file()
+        and os.access(ROOT / "tools/ilbag", os.X_OK)
+    )
+
+
+def ensure_ironlark_webots():
+    home = webots_home()
+    if (home / "webots").is_file() and (home / "bin/webots-bin").is_file():
+        return home
+    if not (home / "tools/build.py").is_file():
+        if home.exists() and any(home.iterdir()):
+            raise RuntimeError(f"Expected ironlark-webots checkout at {home}; set WEBOTS_HOME or remove it.")
+        call("git", "clone", "--depth", "1", "--branch", WEBOTS_BRANCH, WEBOTS_REPO, str(home))
+    call(sys.executable, str(home / "tools/build.py"))
+    return home
+
+
+def setup():
+    for executable in ("uv", "git"):
+        if not shutil.which(executable):
+            raise RuntimeError(f"Install {executable} before running ./ironlark setup.")
+    if not (shutil.which("clang++") or shutil.which("g++")):
+        raise RuntimeError("Install clang++ or g++ before running ./ironlark setup.")
+    CACHE.mkdir(exist_ok=True)
+    home = ensure_ironlark_webots()
+    call(sys.executable, str(ROOT / "tools/build_sitl.py"))
+    if not venv_python().exists():
+        call("uv", "venv", "--python", "3.12.11", str(ROOT / ".venv"))
+    call("uv", "pip", "install", "--python", str(venv_python()), "numpy==2.2.6")
+    env = os.environ.copy()
+    env["WEBOTS_HOME"] = str(home)
+    subprocess.run([str(ROOT / "build.sh")], check=True, env=env)
+    print("Setup complete (100% native, zero Docker). Run ./ironlark doctor, then ./ironlark check or ./ironlark run.")
+
+
+def doctor(overview=True, need_sensing=False):
+    home = webots_home()
+    checks = {
+        "Native ArduPilot SITL": sitl_ready(),
+        "Webots executable": (home / "webots").is_file() and os.access(home / "webots", os.X_OK),
+        "Webots R2025a": (home / "resources/version.txt").is_file()
+        and (home / "resources/version.txt").read_text().strip() == "R2025a",
+        "Python environment": venv_python().is_file(),
+        "ArduPilot Webots assets": (CACHE / "Webots_Python/protos/Iris.proto").is_file(),
+        "Pinned bridge version": (CACHE / "ardupilot-commit").is_file()
+        and (CACHE / "ardupilot-commit").read_text().strip() == COMMIT,
+        "Native controllers": (ROOT / "controllers/flight_bridge/flight_bridge").is_file()
+        and (ROOT / "controllers/flight_bridge/flight_bridge.wbplugin.so").is_file()
+        and (ROOT / "controllers/flight_observer/flight_observer").is_file()
+        and (ROOT / "controllers/flight_observer/flight_observer.wbplugin.so").is_file(),
+    }
+    if need_sensing:
+        checks["Native SHM autonomy & bag (./ironlark setup)"] = native_autonomy_ready()
+    for name, ok in checks.items():
+        print(f"{'OK     ' if ok else 'MISSING'} {name}")
+    ready = all(checks.values())
+    if overview:
+        print(f"{'OK     ' if native_autonomy_ready() else 'MISSING'} Native SHM autonomy/recording binaries")
+        print(f"{'OK     ' if is_ironlark_webots(home) else 'OK     '} Webots backend: {home}")
+        print(f"{'OK     ' if os.environ.get('DISPLAY') else 'MISSING'} Graphical/GPU-offscreen: X11/XWayland DISPLAY")
+    if not ready:
+        raise RuntimeError("Complete setup first with ./ironlark setup.")
+
+
+def check_ports(ports=(5760, 5762, 9002, 9003)):
+    for port in ports:
+        kind = socket.SOCK_STREAM if port < 9000 else socket.SOCK_DGRAM
+        with socket.socket(socket.AF_INET, kind) as probe:
+            if kind == socket.SOCK_STREAM:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError as exc:
+                raise RuntimeError(f"Port {port} is occupied. Stop the other simulation first.") from exc
+
+
+def stop_process(proc):
+    """Stop a process and its whole group: headless Webots outlives xvfb-run and ignores SIGTERM."""
+    if proc is None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 5.0
+    while True:
+        proc.poll()
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            break
+        if time.monotonic() > deadline:
+            os.killpg(proc.pid, signal.SIGKILL)
+            break
+        time.sleep(0.05)
+    proc.wait()
+
+
+def stage_world(run, world, seed):
+    """Generate fresh IronlarkDrone.proto from config/sensors.json and stage the chosen world."""
+    protos = run / "protos"
+    protos.mkdir()
+    sensors = json.loads((ROOT / "config/sensors.json").read_text())
+    meshes_rel = os.path.relpath(CACHE / "Webots_Python/protos/meshes", protos)
+    (protos / "IronlarkDrone.proto").write_text(generate.drone_proto(sensors, meshes_rel))
+
+    worlds = run / "worlds"
+    worlds.mkdir()
+    if world == "empty":
+        target = worlds / "flight_foundation.wbt"
+        target.write_text((ROOT / "worlds/flight_foundation.wbt").read_text())
+        shutil.copyfile(ROOT / "worlds/.flight_foundation.wbproj", worlds / ".flight_foundation.wbproj")
+        return target, None
+    tex_dir = textures.ensure_textures(CACHE)
+    (worlds / "textures").symlink_to(tex_dir, target_is_directory=True)
+    if world == "forest":
+        target = worlds / "forest.wbt"
+        target.write_text(generate.forest_world(seed=seed, tex_url="textures"))
+        return target, None
+    wbt, sim_meta = generate.build_mission_world(world, seed=seed, tex_url="textures")
+    target = worlds / f"{world}.wbt"
+    target.write_text(wbt)
+    # sim-meta.json is read only by flight_observer & mission_eval; mission-brief.json is what autonomy sees.
+    (run / "sim-meta.json").write_text(json.dumps(sim_meta, indent=2) + "\n")
+    (run / "mission-brief.json").write_text(json.dumps(sim_meta["mission_brief"], indent=2) + "\n")
+    return target, sim_meta
+
+
+def sensing_cost(run):
+    lines = re.findall(r"sensing: .* at (\d+) s, wall ([\d.]+)", (run / "webots.log").read_text(errors="replace"))
+    if len(lines) < 2:
+        return {}
+    (sim0, wall0), (sim1, wall1) = lines[0], lines[-1]
+    simulated, wall = int(sim1) - int(sim0), float(wall1) - float(wall0)
+    if simulated <= 0 or wall <= 0:
+        return {}
+    return {
+        "simulated_s": simulated,
+        "wall_s": round(wall, 2),
+        "realtime_factor": round(simulated / wall, 3),
+        "added_wall_time": round(max(0.0, wall / simulated - 1.0), 3),
+    }
+
+
+def sensing_report(run):
+    path = run / "sensing.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def sensing_losses(report):
+    losses = [report["failure"]] if report["failure"] else []
+    if report["dropped"]:
+        losses.append(f"{report['dropped']} messages dropped on a full queue")
+    if report["sent"] < report["queued"]:
+        losses.append(f"{report['queued'] - report['sent']} queued messages never sent")
+    if report["acknowledged"] is not None and report["acknowledged"] != report["sent"]:
+        losses.append(f"the ROS bridge read {report['acknowledged']} of {report['sent']} messages")
+    elif report["acknowledged"] is None and not report["failure"]:
+        losses.append("the ROS bridge never acknowledged the stream")
+    return losses
+
+
+def end_sensing(run, processes, timeout=60.0):
+    (run / "sensing-end").touch()
+    deadline = time.monotonic() + timeout
+    while (report := sensing_report(run)) is None:
+        if any(p is not None and p.poll() is not None for p in processes):
+            raise RuntimeError(f"A simulator process exited before sensing ended. Inspect {run}.")
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"Sensing did not end within {timeout:g} s. Inspect {run / 'webots.log'}.")
+        time.sleep(0.05)
+    if losses := sensing_losses(report):
+        raise RuntimeError(f"Recording incomplete: {'; '.join(losses)}. Inspect {run}.")
+    return report
+
+
+def replay(run):
+    run = Path(run).resolve()
+    bag = run / "bag"
+    if not (bag / "recording.ilbag").is_file():
+        raise RuntimeError(f"No native recording.ilbag in {bag}. Record one with ./ironlark check --record.")
+    ilbag = str(ROOT / "tools/ilbag")
+    call(ilbag, "info", str(bag))
+    call(ilbag, "play", str(bag), "--realtime")
+
+
+def check_replay(run):
+    run = Path(run).resolve()
+    call(str(venv_python()), str(ROOT / "tools/check_replay.py"), str(run))
+
+
+def check_recording(run):
+    run = Path(run).resolve()
+    call(str(venv_python()), str(ROOT / "tools/check_recording.py"), str(run))
+
+
+@contextlib.contextmanager
+def exclusive(instance=0):
+    CACHE.mkdir(exist_ok=True)
+    lock_name = "flight.lock" if instance == 0 else f"flight-{instance}.lock"
+    with (CACHE / lock_name).open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Another Ironlark flight (instance {instance}) is already running.") from exc
+        yield
+
+
+def flight(
+    headless,
+    editor=False,
+    world="mission",
+    seed=7,
+    record=False,
+    standby=False,
+    gcs_port=8080,
+    dashboard_only=False,
+    instance=0,
+):
+    autonomy = world in generate.MISSION_WORLDS
+    need_sensing = record or autonomy
+    interactive = autonomy and not headless
+    hide_window = headless or dashboard_only
+    doctor(overview=False, need_sensing=need_sensing)
+    home = webots_home()
+    use_gpu_offscreen = hide_window and bool(os.environ.get("DISPLAY")) and is_ironlark_webots(home)
+    if not hide_window and not os.environ.get("DISPLAY"):
+        raise RuntimeError("Webots R2025a needs an X11/XWayland DISPLAY; use ./ironlark check for headless.")
+    if hide_window and not use_gpu_offscreen and not shutil.which("xvfb-run"):
+        raise RuntimeError("Headless checks require xvfb-run.")
+
+    port_off = 10 * instance
+    ports = (5760 + port_off, 5762 + port_off, 9002 + port_off, 9003 + port_off)
+    with exclusive(instance):
+        check_ports(ports)
+        run = ROOT / "runs" / (time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}")
+        run.mkdir(parents=True)
+        (run / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "ardupilot_commit": COMMIT,
+                    "webots": "R2025a",
+                    "estimator": "EKF3",
+                    "sitl_image_id": sitl_id(),
+                    "webots_clock_patch_sha256": hashlib.sha256(
+                        (ROOT / "config/ardupilot-webots-clock.patch").read_bytes()
+                    ).hexdigest(),
+                    "mission": "outdoor-to-cave-exploration" if autonomy else "takeoff-hover-land",
+                    "headless": hide_window,
+                    "dashboard_only": dashboard_only,
+                    "world": world,
+                    "seed": seed,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        print(f"Run folder: {run}", flush=True)
+
+        shm_name = f"/ironlark-{os.getpid()}"
+        wait_readers = (1 if record else 0) + (1 if autonomy else 0)
+
+        env = os.environ.copy()
+        env["WEBOTS_HOME"] = str(home)
+        env["PATH"] = str(ROOT / ".venv/bin") + os.pathsep + env.get("PATH", "")
+        env["PYTHONUNBUFFERED"] = "1"
+        env["OPENBLAS_NUM_THREADS"] = "1"
+        env["IRONLARK_RUN_DIR"] = str(run)
+        env["IRONLARK_INSTANCE"] = str(instance)
+        if hide_window and not env.get("IRONLARK_MOVIE"):
+            env["IRONLARK_NO_SPECTATOR"] = "1"
+            if not record and not dashboard_only:
+                env["IRONLARK_NO_RGB"] = "1"
+        if need_sensing:
+            env["IRONLARK_SENSING"] = "1"
+            env["IRONLARK_SHM"] = shm_name
+            env["IRONLARK_SHM_WAIT_READERS"] = str(wait_readers)
+        if not record:
+            env["IRONLARK_FAST_START"] = "1"
+
+        world_path, _ = stage_world(run, world, seed)
+        if world != "empty" and not hide_window:
+            interactions = "viewpointLocked"
+            if not editor:
+                interactions += "::selectionDisabled::3dContextMenuDisabled"
+            world_path.with_name(f".{world_path.stem}.wbproj").write_text(
+                f"Webots Project File version R2025a\nuserInteractions: {interactions}\n"
+            )
+        (run / "controllers").symlink_to(ROOT / "controllers", target_is_directory=True)
+        command = [str(home / "webots"), "--batch", "--mode=realtime", "--stdout", "--stderr"]
+        if hide_window:
+            env["QT_QPA_PLATFORM"] = "xcb"
+            prefs = Path(env.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "Cyberbotics/Webots-R2025a.conf"
+            private = run / "config/Cyberbotics"
+            private.mkdir(parents=True)
+            if prefs.is_file():
+                shutil.copyfile(prefs, private / prefs.name)
+            env["XDG_CONFIG_HOME"] = str(run / "config")
+            if use_gpu_offscreen:
+                env["IRONLARK_NO_WINDOW"] = "1"
+                command = [*command, "--no-rendering", "--minimize"]
+            else:
+                command = ["xvfb-run", "-a", *command, "--no-rendering", "--minimize"]
+        elif not editor:
+            command.append("--fullscreen")
+        command.append(str(world_path))
+
+        webots = sitl = recorder = mission = None
+        py = str(venv_python())
+        with (run / "webots.log").open("w") as webots_log, (run / "sitl.log").open("w") as sitl_log:
+            try:
+                if record:
+                    recorder = subprocess.Popen(
+                        [str(ROOT / "tools/ilbag"), "record", shm_name, str(run / "bag")],
+                        stdout=(run / "bag.log").open("w"),
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                webots = subprocess.Popen(
+                    command, env=env, stdout=webots_log, stderr=subprocess.STDOUT, start_new_session=True
+                )
+                defaults = (
+                    f"{ARDUPILOT_DIR}/default_params/copter.parm,"
+                    f"{CACHE}/Webots_Python/params/iris.parm,{ROOT}/config/flight.parm"
+                    + (f",{ROOT}/config/external_nav.parm" if autonomy else "")
+                )
+                sitl = subprocess.Popen(
+                    [
+                        str(ARDUCOPTER),
+                        "--model",
+                        "webots-python",
+                        "--speedup",
+                        "1",
+                        "--wipe",
+                        "--instance",
+                        str(instance),
+                        "--home",
+                        "31.9500,35.9300,750,0",
+                        "--defaults",
+                        defaults,
+                        "--serial0",
+                        f"tcp:{5760 + port_off}",
+                        "--serial1",
+                        f"tcp:{5762 + port_off}",
+                        "--serial2",
+                        "none",
+                        "--sim-address",
+                        "127.0.0.1",
+                    ],
+                    cwd=str(run),
+                    stdout=sitl_log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+
+                deadline = time.monotonic() + (240.0 if os.environ.get("CI") else 120.0)
+                while not (run / "world-ready").exists():
+                    if webots.poll() is not None or sitl.poll() is not None:
+                        raise RuntimeError(f"A simulator process exited while loading. Inspect {run}.")
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f"World did not load within 120 s. Inspect {run}.")
+                    time.sleep(0.005)
+
+                if autonomy:
+                    mcmd = [
+                        str(ROOT / "autonomy/ironlark-autonomy"),
+                        "--run",
+                        str(run),
+                        "--brief",
+                        str(run / "mission-brief.json"),
+                        "--mavlink",
+                        f"tcp:127.0.0.1:{5760 + port_off}",
+                    ]
+                    if interactive:
+                        hint = (
+                            "Ctrl+C to exit" if dashboard_only else "Webots keys: 1 Chase, 2 Tail, 3 Overview, 4 Free"
+                        )
+                        print(f"Supervisory GCS: http://127.0.0.1:{gcs_port}  ({hint})", flush=True)
+                        mcmd += ["--interactive", "--gcs-port", str(gcs_port)]
+                        if standby:
+                            mcmd.append("--standby")
+                    mission = subprocess.Popen(mcmd, env=env, start_new_session=True)
+                else:
+                    mission = subprocess.Popen(
+                        [py, str(ROOT / "tests/flight_smoke.py"), "--output", str(run / "result.json")],
+                        env=env,
+                        start_new_session=True,
+                    )
+
+                deadline = time.monotonic() + (86400.0 if interactive else 900.0)
+                while mission.poll() is None:
+                    if webots.poll() is not None or sitl.poll() is not None:
+                        if interactive:
+                            break  # user closed Webots cleanly
+                        raise RuntimeError(f"A simulator process exited during flight. Inspect {run}.")
+                    if need_sensing and (stream := sensing_report(run)):
+                        raise RuntimeError(f"Sensing failed during flight: {'; '.join(sensing_losses(stream))}.")
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f"Flight exceeded wall-clock backstop. Inspect {run}.")
+                    time.sleep(0.1)
+
+                if autonomy and not interactive:
+                    (run / "mission-done").touch()
+                    verdict = subprocess.run([py, str(ROOT / "tests/mission_eval.py"), "--judge", str(run)], env=env)
+                    if mission.returncode or verdict.returncode:
+                        raise RuntimeError(f"Autonomous mission check failed. Inspect {run}.")
+                    print(f"PASS: outdoor-to-cave GPS-denied autonomous mission. Report: {run / 'result.json'}")
+                elif not autonomy:
+                    if mission.returncode:
+                        raise RuntimeError(f"Flight check failed. Inspect {run}.")
+                    print(f"PASS: takeoff, hover, landing. Report: {run / 'result.json'}")
+
+                if need_sensing and not interactive:
+                    report = json.loads((run / "result.json").read_text())
+                    stream = end_sensing(run, (webots, sitl))
+                    if recorder is not None:
+                        recorder.wait(timeout=30)
+                        if recorder.returncode != 0:
+                            raise RuntimeError(f"Recorder exited with code {recorder.returncode}. Inspect {run}.")
+                    report["sensing"] = {**stream, **(cost := sensing_cost(run))}
+                    (run / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+                    print(
+                        f"Sensing: {stream['sent']} messages, all acknowledged"
+                        + (f" ({cost['realtime_factor']}x real time)" if cost else "")
+                    )
+                if not hide_window:
+                    print("World left open. Ctrl+C to exit.", flush=True)
+                    webots.wait()
+            except KeyboardInterrupt:
+                if interactive and sitl and webots and (run / "world-ready").exists():
+                    try:
+                        end_sensing(run, (webots, sitl), timeout=2.0)
+                    except RuntimeError as error:
+                        print(f"Sensing shutdown: {error}", file=sys.stderr)
+                raise
+            finally:
+                (run / "mission-done").touch()
+                stop_process(mission)
+                if recorder is not None and recorder.poll() is None:
+                    stop_process(recorder)
+                stop_process(sitl)
+                stop_process(webots)
+                shm_file = Path("/dev/shm") / shm_name.lstrip("/")
+                shm_file.unlink(missing_ok=True)
+
+
+def gate(argv):
+    bin_path = ROOT / "tools/ironlark-gate"
+    if not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+        raise RuntimeError("tools/ironlark-gate is missing. Run ./build.sh first.")
+    res = subprocess.run([str(bin_path), *argv])
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+    # Run world/evaluator Python checks on default fast gate and --all (skip on --dump or pure --flight/--record-smoke)
+    skip_py = any(a in argv for a in ("--dump", "--flight", "--record-smoke", "--world")) and "--all" not in argv
+    if not skip_py:
+        py = str(venv_python()) if venv_python().is_file() else sys.executable
+        py_res = subprocess.run([py, "-m", "unittest", "tests/test_checks.py"], cwd=str(ROOT))
+        if py_res.returncode != 0:
+            sys.exit(py_res.returncode)
+
+
+def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "gate":
+        gate(sys.argv[2:])
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "command", choices=("setup", "doctor", "run", "check", "replay", "check-recording", "check-replay", "gate")
+    )
+    parser.add_argument("run_dir", nargs="?", help="replay/check-recording/check-replay: a run folder (runs/...)")
+    parser.add_argument(
+        "--world",
+        choices=(*generate.MISSION_WORLDS, "forest", "empty"),
+        default=None,
+        help="world to fly: mission, warehouse, canyon, compound, forest, empty (defaults: mission for run, empty for check)",
+    )
+    parser.add_argument("--seed", type=int, default=7, help="procedural world seed (default: 7)")
+    parser.add_argument(
+        "--record", action="store_true", help="record all sensor streams to native Zstd bag (recording.ilbag)"
+    )
+    parser.add_argument("--editor", action="store_true", help="show Webots development UI (run only)")
+    parser.add_argument("--standby", action="store_true", help="run: boot on pad and wait for Supervisory GCS commands")
+    parser.add_argument(
+        "--dashboard-only",
+        action="store_true",
+        help="run the interactive GCS and onboard sensors without rendering the spectator window",
+    )
+    parser.add_argument("--gcs-port", type=int, default=8080, help="run: Supervisory GCS HTTP port (default: 8080)")
+    parser.add_argument("--instance", type=int, default=0, help="parallel instance index (shifts ports by 10*N)")
+    args = parser.parse_args()
+
+    if args.dashboard_only and (args.command != "run" or args.editor or args.world in ("empty", "forest")):
+        parser.error("--dashboard-only needs a mission world with run and cannot be combined with --editor")
+    if args.editor and args.command != "run":
+        parser.error("--editor is only available with run")
+    if args.standby and args.command != "run":
+        parser.error("--standby is only available with run")
+    if args.command in ("replay", "check-recording", "check-replay"):
+        if not args.run_dir:
+            parser.error(f"{args.command} needs a run folder")
+        {"replay": replay, "check-recording": check_recording, "check-replay": check_replay}[args.command](args.run_dir)
+    elif args.command == "setup":
+        setup()
+    elif args.command == "doctor":
+        doctor()
+    else:
+        world = args.world or ("empty" if args.command == "check" else "mission")
+        flight(
+            headless=args.command == "check",
+            editor=args.editor,
+            world=world,
+            seed=args.seed,
+            record=args.record,
+            standby=args.standby,
+            gcs_port=args.gcs_port,
+            dashboard_only=args.dashboard_only,
+            instance=args.instance,
+        )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nSimulation stopped.", file=sys.stderr)
+        sys.exit(130)
+    except (RuntimeError, subprocess.CalledProcessError, OSError) as error:
+        print(f"Ironlark: {error}", file=sys.stderr)
+        sys.exit(1)

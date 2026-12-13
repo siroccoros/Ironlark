@@ -1,0 +1,8 @@
+{
+  global:
+    wb_inproc_create;
+    wb_inproc_step;
+    wb_inproc_destroy;
+  local:
+    *;
+};

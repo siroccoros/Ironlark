@@ -1,0 +1,114 @@
+name: Zero-Regression Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ironlark-gate-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  WEBOTS_REPO: ${{ vars.WEBOTS_REPO || 'siroccoros/ironlark-webots' }}
+  WEBOTS_REF: ${{ vars.WEBOTS_REF || 'main' }}
+
+jobs:
+  fast-gate:
+    name: Build + Fast C++20 Gate (ELF64, Firewall, Fuzzers, Microbench)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout ironlark-webots
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.WEBOTS_REPO }}
+          ref: ${{ env.WEBOTS_REF }}
+          path: webots
+
+      - name: Install native build dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld ninja-build python3 python3-numpy libzstd-dev
+
+      - name: Build libController from ironlark-webots
+        run: python3 webots/tools/build.py --no-cache lib/controller/libController.so
+
+      - name: Build all Ironlark C++20 binaries & plugins (zero cache)
+        env:
+          WEBOTS_HOME: ${{ github.workspace }}/webots
+        run: ./build.sh
+
+      - name: Run C++20 fast gate (ELF64, firewall, unit tests, fuzzers, microbenchmarks)
+        run: ./tools/ironlark-gate --fast --ci
+
+      - name: Run world generator & mission evaluator checks
+        run: python3 -m unittest tests/test_checks.py
+
+  flight-gate:
+    name: Flight Gate (${{ matrix.label }})
+    needs: fast-gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: mission-s7
+            args: "--flight --world mission --seed 7 --ci"
+          - label: mission-s11
+            args: "--flight --world mission --seed 11 --ci"
+          - label: warehouse-s7
+            args: "--flight --world warehouse --seed 7 --ci"
+          - label: canyon-s7
+            args: "--flight --world canyon --seed 7 --ci"
+          - label: compound-s7
+            args: "--flight --world compound --seed 7 --ci"
+          - label: record-replay
+            args: "--record-smoke --ci"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout ironlark-webots
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.WEBOTS_REPO }}
+          ref: ${{ env.WEBOTS_REF }}
+          path: webots
+
+      - name: Install build & headless GL dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld ninja-build make python3 python3-venv python3-pip python3-numpy \
+            ca-certificates curl \
+            libassimp-dev libzstd-dev libfreetype-dev libpng-dev libjpeg-dev zlib1g-dev libfontconfig1 \
+            libgl1-mesa-dev libgl1-mesa-dri libegl1 libx11-dev libxcb1 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render0 libxcb-render-util0 libxcb-shape0 libxcb-shm0 libxcb-sync1 \
+            libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 xvfb mesa-utils
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build ironlark-webots
+        run: python3 webots/tools/build.py --no-cache
+
+      - name: Setup native Ironlark + ArduPilot SITL
+        env:
+          WEBOTS_HOME: ${{ github.workspace }}/webots
+        run: ./ironlark setup && ./ironlark doctor
+
+      - name: Run zero-regression flight/recording gate
+        env:
+          WEBOTS_HOME: ${{ github.workspace }}/webots
+          IRONLARK_NO_WINDOW: "1"
+        run: xvfb-run -a -s "-screen 0 1280x720x24" ./tools/ironlark-gate ${{ matrix.args }}

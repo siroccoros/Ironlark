@@ -1,0 +1,248 @@
+"""Execute and evaluate the simulated takeoff/hover/land integration gate."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from sensing import mavlink_mini as _mavlink  # noqa: E402
+
+
+def judge(truth, autopilot_seconds):
+    """The flight as Webots measured it (flight_observer's ground truth, every 100 ms of simulated time), never as the
+    autopilot reported it: the trajectory covers the flight without a gap, and shows a takeoff, a continuous 5-second
+    hover at 2.5-3.5 m, a landing back on the ground (z = 0 in both worlds) and no drift."""
+    if not truth:
+        raise RuntimeError("No independent Webots trajectory was recorded")
+    times = [sample["time"] for sample in truth]
+    gaps = [(a, b) for a, b in zip(times, times[1:]) if b - a > 0.1 + 1e-6]
+    if times[0] > 0.2 or gaps:
+        first = f", the first from {gaps[0][0]:.1f} to {gaps[0][1]:.1f} s" if gaps else ""
+        raise RuntimeError(
+            f"The Webots trajectory does not cover the flight: starts at {times[0]:.1f} s, {len(gaps)} gaps{first}"
+        )
+    # The streams are sampled independently at 10 Hz. A one-second allowance
+    # accommodates startup/sampling offsets while catching backend clock jumps.
+    clock_difference = abs(autopilot_seconds - times[-1])
+    if clock_difference > 1:
+        raise RuntimeError(f"Autopilot/Webots clock mismatch: {clock_difference:.2f} s")
+    heights = [sample["position"][2] for sample in truth]
+    peak = max(heights)
+    hover, entered = 0.0, None  # the longest stay in the band, and when the current one began
+    for at, height in zip(times, heights):
+        if not 2.5 <= height <= 3.5:
+            entered = None
+            continue
+        entered = at if entered is None else entered
+        hover = max(hover, at - entered)
+    start_xy = truth[0]["position"][:2]
+    drift = max(
+        math.hypot(sample["position"][0] - start_xy[0], sample["position"][1] - start_xy[1]) for sample in truth
+    )
+    if not 2.5 <= peak <= 4:
+        raise RuntimeError(f"Physical takeoff height out of bounds: {peak:.2f} m")
+    if hover < 5:
+        raise RuntimeError(f"No physical 5-second hover at 2.5-3.5 m: the longest lasted {hover:.1f} s")
+    if not -0.2 <= heights[-1] <= 0.2:
+        raise RuntimeError(f"Drone did not physically land: final height {heights[-1]:.2f} m")
+    if drift > 1.5:
+        raise RuntimeError(f"Excessive horizontal drift: {drift:.2f} m")
+    return {
+        "peak_height_m": peak,
+        "hover_s": round(hover, 1),
+        "final_height_m": heights[-1],
+        "max_horizontal_drift_m": drift,
+        "clock_difference_s": clock_difference,
+    }
+
+
+class Flight:
+    def __init__(self, output):
+        self.output = output
+        self.connection = None
+        self.messages = {}
+        self.events = []
+        self.log = output.with_name("telemetry.jsonl").open("w", buffering=1)
+        self.started = time.monotonic()
+        self.last_heartbeat = 0
+        self.sim_time = None  # autopilot boot time in seconds; tracks simulated time
+
+    def event(self, state):
+        print(state, flush=True)
+        self.events.append({"state": state, "wall_seconds": time.monotonic() - self.started})
+        # Presentation consumes this state; it cannot send commands back.
+        status = self.output.with_name("flight-state.json")
+        temporary = status.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"state": state}) + "\n")
+        temporary.replace(status)
+
+    def poll(self):
+        now = time.monotonic()
+        if now - self.last_heartbeat >= 1:
+            self.connection.mav.heartbeat_send(_mavlink.MAV_TYPE_GCS, _mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+            self.last_heartbeat = now
+        message = self.connection.recv_match(blocking=True, timeout=0.2)
+        if message and message.get_type() != "BAD_DATA":
+            self.messages[message.get_type()] = message
+            boot = getattr(message, "time_boot_ms", None)
+            if boot is not None:
+                self.sim_time = boot / 1000
+            self.log.write(json.dumps(message.to_dict()) + "\n")
+            if message.get_type() == "STATUSTEXT":
+                print(f"  ArduPilot: {message.text}", flush=True)
+        return message
+
+    def expired(self, sim_start, wall_start, timeout):
+        """Timeouts run on simulated time, so a slow renderer cannot fail a
+        correct flight. A wall-clock backstop still catches a stalled simulator."""
+        if self.sim_time is not None and sim_start is not None and self.sim_time - sim_start > timeout:
+            return True
+        return time.monotonic() - wall_start > max(4 * timeout, 60)
+
+    def wait(self, description, predicate, timeout=30):
+        sim_start, wall_start = self.sim_time, time.monotonic()
+        while not self.expired(sim_start, wall_start, timeout):
+            message = self.poll()
+            if sim_start is None:
+                sim_start = self.sim_time
+            if message and predicate(message):
+                return message
+        raise RuntimeError(f"Timeout: {description}")
+
+    def command(self, command, *params):
+        self.connection.mav.command_long_send(
+            self.connection.target_system,
+            self.connection.target_component,
+            command,
+            0,
+            *(list(params) + [0] * (7 - len(params))),
+        )
+        ack = self.wait(
+            f"command acknowledgement {command}", lambda m: m.get_type() == "COMMAND_ACK" and m.command == command, 10
+        )
+        if ack.result != _mavlink.MAV_RESULT_ACCEPTED:
+            # The explanatory STATUSTEXT can arrive after the acknowledgement.
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                self.poll()
+            status = self.messages.get("STATUSTEXT")
+            detail = f": {status.text}" if status else ""
+            raise RuntimeError(f"Command {command} rejected with result {ack.result}{detail}")
+
+    def mode(self, value):
+        self.command(_mavlink.MAV_CMD_DO_SET_MODE, _mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, value)
+        self.wait(f"mode {value}", lambda m: m.get_type() == "HEARTBEAT" and m.custom_mode == value)
+
+    def connect(self):
+        self.event("CONNECTING")
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            try:
+                self.connection = _mavlink.mavlink_connection("tcp:127.0.0.1:5760", source_system=255, retries=0)
+                break
+            except OSError:
+                time.sleep(0.5)
+        if self.connection is None:
+            raise RuntimeError("SITL did not expose MAVLink on loopback port 5760")
+        heartbeat = self.wait("autopilot heartbeat", lambda m: m.get_type() == "HEARTBEAT", 45)
+        self.connection.target_system = heartbeat.get_srcSystem()
+        self.connection.target_component = heartbeat.get_srcComponent()
+        self.connection.mav.request_data_stream_send(
+            self.connection.target_system, self.connection.target_component, _mavlink.MAV_DATA_STREAM_ALL, 10, 1
+        )
+        self.connection.mav.param_request_read_send(
+            self.connection.target_system, self.connection.target_component, b"AHRS_EKF_TYPE", -1
+        )
+        estimator = self.wait(
+            "EKF3 configuration", lambda m: m.get_type() == "PARAM_VALUE" and m.param_id == "AHRS_EKF_TYPE"
+        )
+        if estimator.param_value != 3:
+            raise RuntimeError("Expected EKF3; refusing to validate a ground-truth-driven autopilot")
+
+    def execute(self):
+        self.connect()
+        self.event("WAITING_FOR_POSITION")
+        self.wait("GPS fix", lambda m: m.get_type() == "GPS_RAW_INT" and m.fix_type >= 3, 60)
+        # Require the EKF to have an absolute horizontal position estimate.
+        self.wait(
+            "EKF position", lambda m: m.get_type() == "EKF_STATUS_REPORT" and m.flags & 16 and not m.flags & 128, 60
+        )
+        self.wait("local position", lambda m: m.get_type() == "LOCAL_POSITION_NED")
+        self.mode(4)  # GUIDED
+        self.event("ARMING")
+        self.command(_mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1)
+        self.wait("armed", lambda m: m.get_type() == "HEARTBEAT" and m.base_mode & _mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+        self.command(_mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, 3)
+        self.event("TAKING_OFF")
+        self.wait(
+            "3 metre altitude", lambda m: m.get_type() == "GLOBAL_POSITION_INT" and 2700 <= m.relative_alt <= 3400, 45
+        )
+        self.event("HOVERING")
+        # The autopilot's altitude decides when to land; judge() measures the hover on Webots' trajectory.
+        start = None
+        hovered = False
+        sim_start, wall_start = self.sim_time, time.monotonic()
+        while not self.expired(sim_start, wall_start, 25):
+            message = self.poll()
+            if not message or message.get_type() != "GLOBAL_POSITION_INT":
+                continue
+            altitude = message.relative_alt / 1000
+            if not 2.5 <= altitude <= 3.5:
+                start = None
+                continue
+            if start is None:
+                start = message.time_boot_ms
+            if message.time_boot_ms - start >= 5000:
+                hovered = True
+                break
+        if not hovered:
+            raise RuntimeError("Could not sustain a 5-second hover within 0.5 m of target altitude")
+        self.event("LANDING")
+        self.mode(9)  # LAND
+        self.wait(
+            "landed and disarmed",
+            lambda m: m.get_type() == "HEARTBEAT" and not m.base_mode & _mavlink.MAV_MODE_FLAG_SAFETY_ARMED,
+            60,
+        )
+        self.event("EVALUATING")
+        # Ground truth is read only after the mission, never to command the vehicle.
+        truth = [json.loads(line) for line in self.output.with_name("ground_truth.jsonl").read_text().splitlines()]
+        autopilot_time = self.messages.get("SYSTEM_TIME")
+        if autopilot_time is None:
+            raise RuntimeError("No autopilot clock was recorded")
+        measurements = judge(truth, autopilot_time.time_boot_ms / 1000)
+        self.event("COMPLETED")
+        return measurements
+
+    def close(self):
+        self.log.close()
+        if self.connection:
+            self.connection.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    flight = Flight(args.output)
+    report = {"passed": False, "estimator": "EKF3", "position_source": "simulated GPS"}
+    try:
+        report["measurements"] = flight.execute()
+        report["passed"] = True
+    except Exception as exc:
+        report["error"] = str(exc)
+        flight.event(f"FAILED: {exc}")
+        # The enclosing launcher tears down this software-only simulation on failure.
+    finally:
+        report["events"] = flight.events
+        args.output.write_text(json.dumps(report, indent=2) + "\n")
+        flight.close()
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

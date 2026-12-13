@@ -1,0 +1,352 @@
+#pragma once
+// Direct C++20 lock-free /dev/shm onboard sensor subscriber for Ironlark autonomy.
+// Reads strictly onboard sensors (KIND_IMU, KIND_LIDAR, KIND_IMAGE, static lidar TF)
+// — NEVER KIND_TRUTH or KIND_CLOCK — with zero shared-library/ctypes overhead.
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "math_kernels.hpp"
+#include "../sensing/shm_bus.hpp"
+
+namespace ironlark::shm {
+
+struct ImuSample {
+  double stamp;
+  double gx, gy, gz;
+  double ax, ay, az;
+};
+
+inline void rotate_vec_quat(const double q[4], double vx, double vy, double vz, double &ox, double &oy, double &oz) {
+  double qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+  double tx = 2.0 * (qy * vz - qz * vy);
+  double ty = 2.0 * (qz * vx - qx * vz);
+  double tz = 2.0 * (qx * vy - qy * vx);
+  ox = vx + qw * tx + (qy * tz - qz * ty);
+  oy = vy + qw * ty + (qz * tx - qx * tz);
+  oz = vz + qw * tz + (qx * ty - qy * tx);
+}
+
+class NativeShmSub {
+public:
+  NativeShmSub(const std::string &shm_name, bool capture_camera)
+      : shm_name_(shm_name), capture_camera_(capture_camera) {
+    reader_thread_ = std::thread(&NativeShmSub::reader_loop, this);
+  }
+
+  ~NativeShmSub() { stop(); }
+
+  void stop() {
+    if (stop_.exchange(true)) return;
+    lidar_cv_.notify_all();
+    imu_cv_.notify_all();
+    cam_cv_.notify_all();
+    if (reader_thread_.joinable()) reader_thread_.join();
+  }
+
+  void set_velocity(double vx, double vy, double vz) {
+    vel_x_.store(vx, std::memory_order_relaxed);
+    vel_y_.store(vy, std::memory_order_relaxed);
+    vel_z_.store(vz, std::memory_order_relaxed);
+  }
+
+  double last_imu_stamp() const { return last_imu_stamp_.load(std::memory_order_acquire); }
+
+  void get_lidar_tf(double t_out[3], double q_out[4]) const {
+    std::lock_guard<std::mutex> lk(tf_mu_);
+    std::memcpy(t_out, lidar_t_, 3 * sizeof(double));
+    std::memcpy(q_out, lidar_q_, 4 * sizeof(double));
+  }
+
+  bool wait_imu_and_propagate(double t0, double t1, bool do_wait, double R_io[9], double *out_last_imu,
+                              double *out_wait_s) {
+    auto w0 = std::chrono::steady_clock::now();
+    bool synced = true;
+    if (do_wait && last_imu_stamp_.load(std::memory_order_acquire) < t1 - 0.01) {
+      std::unique_lock<std::mutex> lk(imu_mu_);
+      synced = imu_cv_.wait_for(lk, std::chrono::milliseconds(1500), [&] {
+        return last_imu_stamp_.load(std::memory_order_acquire) >= t1 - 0.01 || stop_.load(std::memory_order_acquire);
+      });
+    }
+    if (out_wait_s) {
+      *out_wait_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
+    }
+    if (out_last_imu) *out_last_imu = last_imu_stamp_.load(std::memory_order_acquire);
+    if (!synced) return false;
+
+    if (t1 > t0) {
+      propagate_rotation(t0, t1, R_io);
+    }
+    return true;
+  }
+
+  void propagate_rotation(double t0, double t1, double R_io[9]) {
+    std::vector<ImuSample> sel;
+    double bias[3];
+    {
+      std::lock_guard<std::mutex> lk(imu_mu_);
+      bias[0] = gyro_bias_[0];
+      bias[1] = gyro_bias_[1];
+      bias[2] = gyro_bias_[2];
+      sel.reserve(64);
+      for (const auto &s : imu_buf_) {
+        if (s.stamp > t0 && s.stamp <= t1 + 1e-4) sel.push_back(s);
+      }
+      while (!imu_buf_.empty() && imu_buf_.front().stamp < t1 - 2.0)
+        imu_buf_.pop_front();
+    }
+    double vx = vel_x_.load(std::memory_order_relaxed);
+    double vy = vel_y_.load(std::memory_order_relaxed);
+    double vz = vel_z_.load(std::memory_order_relaxed);
+    double v_norm = std::sqrt(vx * vx + vy * vy + vz * vz);
+
+    double prev_t = t0;
+    for (const auto &s : sel) {
+      double dt = s.stamp - prev_t;
+      prev_t = s.stamp;
+      if (!(dt > 0.0 && dt < 0.1)) continue;
+      double w[3] = {(s.gx - bias[0]) * dt, (s.gy - bias[1]) * dt, (s.gz - bias[2]) * dt};
+      double dR[9];
+      kernels::rodrigues_mat(w, dR);
+      kernels::mat3_mul(R_io, dR, R_io);
+      double a_norm = std::sqrt(s.ax * s.ax + s.ay * s.ay + s.az * s.az);
+      double g_norm = std::sqrt(s.gx * s.gx + s.gy * s.gy + s.gz * s.gz);
+      if (v_norm < 0.15 && g_norm < 0.05 && std::abs(a_norm - 9.81) < 0.35 && a_norm > 1e-6) {
+        double ax = s.ax / a_norm, ay = s.ay / a_norm, az = s.az / a_norm;
+        double ux = R_io[0] * ax + R_io[1] * ay + R_io[2] * az;
+        double uy = R_io[3] * ax + R_io[4] * ay + R_io[5] * az;
+        double corr[3] = {0.05 * uy, -0.05 * ux, 0.0};
+        double cR[9];
+        kernels::rodrigues_mat(corr, cR);
+        kernels::mat3_mul(cR, R_io, R_io);
+      }
+    }
+  }
+
+  int wait_lidar(uint64_t after_seq, int timeout_ms, uint64_t &out_seq, double &out_stamp, double &out_recv_lag,
+                 std::vector<double> &out_pts) {
+    std::unique_lock<std::mutex> lk(lidar_mu_);
+    bool ok = lidar_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                 [&] { return lidar_seq_ != after_seq || stop_.load(std::memory_order_acquire); });
+    if (stop_.load(std::memory_order_acquire)) return -1;
+    if (!ok || lidar_seq_ == after_seq) return 0;
+    out_seq = lidar_seq_;
+    out_stamp = lidar_stamp_;
+    out_recv_lag = lidar_recv_lag_;
+    out_pts.assign(lidar_pts_.begin(), lidar_pts_.begin() + static_cast<size_t>(lidar_count_) * 3);
+    return lidar_count_;
+  }
+
+  bool wait_camera(uint64_t after_seq, int timeout_ms, uint64_t &out_seq, int &out_w, int &out_h, int64_t &out_recv_ms,
+                   std::vector<uint8_t> &out_buf) {
+    std::unique_lock<std::mutex> lk(cam_mu_);
+    bool ok = cam_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
+      return (cam_seq_ != 0 && cam_seq_ != after_seq) || stop_.load(std::memory_order_acquire);
+    });
+    if (stop_.load(std::memory_order_acquire) || !ok || cam_seq_ == 0 || cam_seq_ == after_seq) return false;
+    out_seq = cam_seq_;
+    out_w = cam_w_;
+    out_h = cam_h_;
+    out_recv_ms = cam_recv_ms_;
+    out_buf = cam_data_;
+    return !out_buf.empty();
+  }
+
+private:
+  void reader_loop() {
+    ironlark::ShmReader reader;
+    if (!reader.attach(shm_name_, /*lossless=*/false, 60000, &stop_)) {
+      return;
+    }
+
+    {
+      const auto &m = reader.meta();
+      std::lock_guard<std::mutex> lk(tf_mu_);
+      std::memcpy(lidar_t_, m.lidar_t, sizeof(lidar_t_));
+      std::memcpy(lidar_q_, m.lidar_q, sizeof(lidar_q_));
+      lidar_rot_ident_ = (lidar_q_[0] == 0.0 && lidar_q_[1] == 0.0 && lidar_q_[2] == 0.0 && lidar_q_[3] == 1.0);
+    }
+
+    std::vector<uint8_t> scratch;
+    scratch.reserve(capture_camera_ ? (640 * 480 * 4 + 64) : (256 * 1024));
+
+    while (!stop_.load(std::memory_order_acquire)) {
+      auto st = reader.read_next(
+          50,
+          [&](const ironlark::WireHeader &wh, auto &&copy_payload) {
+            const double stamp = static_cast<double>(wh.time_ns) * 1e-9;
+
+            // Strictly onboard sensors only — NEVER KIND_TRUTH or KIND_CLOCK!
+            if (wh.kind == ironlark::KIND_IMU) {
+              if (wh.length < 80) return;
+              double vals[10];
+              copy_payload(vals, sizeof(vals));
+              on_imu(stamp, vals[4], vals[5], vals[6], vals[7], vals[8], vals[9]);
+            } else if (wh.kind == ironlark::KIND_LIDAR) {
+              if (wh.length < 4) return;
+              scratch.resize(wh.length);
+              copy_payload(scratch.data(), wh.length);
+              uint32_t count = 0;
+              std::memcpy(&count, scratch.data(), 4);
+              if (count == 0 || 4 + static_cast<size_t>(count) * 20 > scratch.size()) return;
+              on_lidar(stamp, scratch.data() + 4, static_cast<int>(count));
+            } else if (wh.kind == ironlark::KIND_IMAGE && capture_camera_) {
+              if (wh.length < 4) return;
+              scratch.resize(wh.length);
+              copy_payload(scratch.data(), wh.length);
+              uint16_t dims[2];
+              std::memcpy(dims, scratch.data(), 4);
+              size_t expected = static_cast<size_t>(dims[0]) * static_cast<size_t>(dims[1]) * 4;
+              if (4 + expected != scratch.size()) return;
+              on_camera(dims[0], dims[1], scratch.data() + 4, expected);
+            }
+          },
+          &stop_);
+
+      if (st == ironlark::ShmReader::ReadStatus::Eof || st == ironlark::ShmReader::ReadStatus::Error) {
+        break;
+      }
+    }
+    reader.detach();
+  }
+
+  void on_imu(double stamp, double gx, double gy, double gz, double ax, double ay, double az) {
+    {
+      std::lock_guard<std::mutex> lk(imu_mu_);
+      if (imu_buf_.size() >= 2000) imu_buf_.pop_front();
+      imu_buf_.push_back({stamp, gx, gy, gz, ax, ay, az});
+      if (bias_count_ < 2500) {
+        double vx = vel_x_.load(std::memory_order_relaxed);
+        double vy = vel_y_.load(std::memory_order_relaxed);
+        double vz = vel_z_.load(std::memory_order_relaxed);
+        double v2 = vx * vx + vy * vy + vz * vz;
+        double g2 = gx * gx + gy * gy + gz * gz;
+        double a_norm = std::sqrt(ax * ax + ay * ay + az * az);
+        if (v2 < 0.0225 && g2 < 0.0025 && std::abs(a_norm - 9.81) < 0.35) {
+          bias_sum_[0] += gx;
+          bias_sum_[1] += gy;
+          bias_sum_[2] += gz;
+          ++bias_count_;
+          if (bias_count_ >= 250) {
+            double inv = 1.0 / static_cast<double>(bias_count_);
+            gyro_bias_[0] = bias_sum_[0] * inv;
+            gyro_bias_[1] = bias_sum_[1] * inv;
+            gyro_bias_[2] = bias_sum_[2] * inv;
+          }
+        }
+      }
+    }
+    double prev = last_imu_stamp_.load(std::memory_order_relaxed);
+    if (stamp > prev) {
+      last_imu_stamp_.store(stamp, std::memory_order_release);
+      imu_cv_.notify_all();
+    }
+  }
+
+  void on_lidar(double stamp, const uint8_t *raw, int count) {
+    double recv_lag = std::max(0.0, last_imu_stamp_.load(std::memory_order_acquire) - stamp);
+
+    double t_off[3], q_off[4];
+    bool rot_ident;
+    {
+      std::lock_guard<std::mutex> lk(tf_mu_);
+      std::memcpy(t_off, lidar_t_, sizeof(t_off));
+      std::memcpy(q_off, lidar_q_, sizeof(q_off));
+      rot_ident = lidar_rot_ident_;
+    }
+
+    lidar_scratch_.resize(static_cast<size_t>(count) * 3);
+    double *dst = lidar_scratch_.data();
+    constexpr size_t pstep = 20;
+    if (rot_ident) {
+      const double tx = t_off[0], ty = t_off[1], tz = t_off[2];
+      for (int i = 0; i < count; ++i) {
+        float xyz[3];
+        std::memcpy(xyz, raw + static_cast<size_t>(i) * pstep, 12);
+        dst[i * 3 + 0] = static_cast<double>(xyz[0]) + tx;
+        dst[i * 3 + 1] = static_cast<double>(xyz[1]) + ty;
+        dst[i * 3 + 2] = static_cast<double>(xyz[2]) + tz;
+      }
+    } else {
+      for (int i = 0; i < count; ++i) {
+        float xyz[3];
+        std::memcpy(xyz, raw + static_cast<size_t>(i) * pstep, 12);
+        double ox, oy, oz;
+        rotate_vec_quat(q_off, xyz[0], xyz[1], xyz[2], ox, oy, oz);
+        dst[i * 3 + 0] = ox + t_off[0];
+        dst[i * 3 + 1] = oy + t_off[1];
+        dst[i * 3 + 2] = oz + t_off[2];
+      }
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(lidar_mu_);
+      lidar_pts_.swap(lidar_scratch_);
+      lidar_count_ = count;
+      lidar_stamp_ = stamp;
+      lidar_recv_lag_ = recv_lag;
+      ++lidar_seq_;
+    }
+    lidar_cv_.notify_all();
+  }
+
+  void on_camera(int w, int h, const uint8_t *bgra, size_t bytes) {
+    int64_t recv_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    {
+      std::lock_guard<std::mutex> lk(cam_mu_);
+      cam_data_.assign(bgra, bgra + bytes);
+      cam_w_ = w;
+      cam_h_ = h;
+      cam_recv_ms_ = recv_ms;
+      ++cam_seq_;
+    }
+    cam_cv_.notify_all();
+  }
+
+  std::string shm_name_;
+  bool capture_camera_ = false;
+  std::atomic<bool> stop_{false};
+  std::thread reader_thread_;
+
+  mutable std::mutex tf_mu_;
+  double lidar_t_[3] = {0.0, 0.0, 0.083};
+  double lidar_q_[4] = {0.0, 0.0, 0.0, 1.0};
+  bool lidar_rot_ident_ = true;
+
+  std::mutex imu_mu_;
+  std::condition_variable imu_cv_;
+  std::deque<ImuSample> imu_buf_;
+  double bias_sum_[3] = {0, 0, 0};
+  double gyro_bias_[3] = {0, 0, 0};
+  int bias_count_ = 0;
+  std::atomic<double> last_imu_stamp_{-1.0};
+  std::atomic<double> vel_x_{0.0}, vel_y_{0.0}, vel_z_{0.0};
+
+  std::mutex lidar_mu_;
+  std::condition_variable lidar_cv_;
+  std::vector<double> lidar_pts_, lidar_scratch_;
+  int lidar_count_ = 0;
+  double lidar_stamp_ = 0.0;
+  double lidar_recv_lag_ = 0.0;
+  uint64_t lidar_seq_ = 0;
+
+  std::mutex cam_mu_;
+  std::condition_variable cam_cv_;
+  std::vector<uint8_t> cam_data_;
+  int cam_w_ = 0, cam_h_ = 0;
+  int64_t cam_recv_ms_ = 0;
+  uint64_t cam_seq_ = 0;
+};
+
+}  // namespace ironlark::shm

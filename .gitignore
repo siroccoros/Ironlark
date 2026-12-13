@@ -1,0 +1,30 @@
+# Python caches and local configuration
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.env.*
+!.env.example
+node_modules/
+
+# Downloaded tools, assets, runtime products and logs
+/.cache/
+/.venv/
+/webots/
+/runs/
+/protos/
+/*.tar
+/*.tar.*
+/*.tgz
+/*.zip
+*.log
+*.mp4
+
+# Compiled native binaries, plugins, and zero-regression gate
+/autonomy/ironlark-autonomy
+/controllers/flight_bridge/flight_bridge
+/controllers/flight_bridge/flight_bridge.wbplugin.so
+/controllers/flight_observer/flight_observer
+/controllers/flight_observer/flight_observer.wbplugin.so
+/tools/ilbag
+/tools/ironlark-gate
