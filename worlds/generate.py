@@ -419,7 +419,12 @@ def _enclosure_shell_dir(
     solids = [
         assets.box_solid(f"{prefix}_roof", (xc, yc, height + 0.2), (dx + 1.2, dy + 1.4, 0.4), roof_app),
         assets.box_solid(
-            f"{prefix}_ceiling", (xc, yc, height - 0.01), (dx, dy, 0.02), ceiling_app, collide=False, cast_shadows=False
+            f"{prefix}_ceiling",
+            (xc, yc, height - 0.02),
+            (dx - 0.82, dy - 0.82, 0.02),
+            ceiling_app,
+            collide=False,
+            cast_shadows=False,
         ),
     ]
     # The front and rear span the entire facade. Butt the side runs against
@@ -451,7 +456,7 @@ def _enclosure_shell_dir(
             )
         )
     solids.append(wall("wall_back", back, 0, thickness, 2 * outer_half))
-    lintel_span = door_half * 2 + 0.4
+    lintel_span = opening * 2
     lx, ly = (front, 0) if along_x else (0, front)
     sx, sy = (0.85, lintel_span) if along_x else (lintel_span, 0.85)
     solids.append(
@@ -1067,8 +1072,8 @@ def warehouse_world(seed=7, tex_url="textures"):
     )
     solids.extend(shell)
     # Reinforced lower dado band along inside/outside base for architectural realism (visual).
-    solids.append(assets.box_solid("wh_dado_n", (31.0, 10.75, 0.75), (19.6, 0.12, 1.5), lower_wall_app, collide=False))
-    solids.append(assets.box_solid("wh_dado_s", (31.0, -10.75, 0.75), (19.6, 0.12, 1.5), lower_wall_app, collide=False))
+    solids.append(assets.box_solid("wh_dado_n", (31.0, 10.75, 0.75), (19.4, 0.12, 1.5), lower_wall_app, collide=False))
+    solids.append(assets.box_solid("wh_dado_s", (31.0, -10.75, 0.75), (19.4, 0.12, 1.5), lower_wall_app, collide=False))
     solids.extend(assets.portal_beacons(21.0, 3.2, 4.6, tex_url=tex_url, color=(0.95, 0.65, 0.08)))
 
     # Steel trusses & crisp cool-white warehouse overhead lighting.

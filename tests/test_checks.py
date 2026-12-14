@@ -498,6 +498,270 @@ class WorldGen(unittest.TestCase):
         self.assertEqual(fw.count("{"), fw.count("}"))
         self.assertEqual(fw.count("["), fw.count("]"))
 
+    def test_no_coplanar_box_z_fighting(self):
+        """Reject any coplanar overlapping visual Box faces across all mission worlds (including Trim boxes)."""
+
+        def axis_angle_mat(ax, ay, az, ang):
+            n = math.sqrt(ax * ax + ay * ay + az * az) or 1.0
+            x, y, z = ax / n, ay / n, az / n
+            c, s = math.cos(ang), math.sin(ang)
+            t = 1.0 - c
+            return (
+                (t * x * x + c, t * x * y - s * z, t * x * z + s * y),
+                (t * x * y + s * z, t * y * y + c, t * y * z - s * x),
+                (t * x * z - s * y, t * y * z + s * x, t * z * z + c),
+            )
+
+        eye = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+
+        def mat_mul(a, b):
+            return tuple(tuple(sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)) for i in range(3))
+
+        def mat_vec(r, v):
+            return (
+                r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
+                r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
+                r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
+            )
+
+        def parse_visual_boxes(wbt):
+            toks = re.findall(r'"[^"]*"|[{}\[\]]|[^\s{}\[\]"]+', re.sub(r"#[^\n]*", "", wbt))
+            n = len(toks)
+            boxes = []
+
+            def skip(idx):
+                oc = toks[idx]
+                cc = "}" if oc == "{" else "]"
+                depth = 1
+                idx += 1
+                while idx < n and depth > 0:
+                    if toks[idx] == oc:
+                        depth += 1
+                    elif toks[idx] == cc:
+                        depth -= 1
+                    idx += 1
+                return idx
+
+            def walk(idx, pt, pr, owner):
+                if idx < n and toks[idx] == "DEF":
+                    idx += 2
+                if idx < n and toks[idx] == "USE":
+                    return idx + 2
+                if idx >= n:
+                    return idx
+                ntype = toks[idx]
+                idx += 1
+                if idx >= n or toks[idx] != "{":
+                    return idx
+                idx += 1
+                lt = (0.0, 0.0, 0.0)
+                lr = eye
+                name = owner
+                children_spans = []
+                geom_span = None
+                bsz = None
+                while idx < n and toks[idx] != "}":
+                    fld = toks[idx]
+                    idx += 1
+                    if fld == "translation":
+                        lt = (float(toks[idx]), float(toks[idx + 1]), float(toks[idx + 2]))
+                        idx += 3
+                    elif fld == "rotation":
+                        lr = axis_angle_mat(
+                            float(toks[idx]), float(toks[idx + 1]), float(toks[idx + 2]), float(toks[idx + 3])
+                        )
+                        idx += 4
+                    elif fld == "name":
+                        name = toks[idx].strip('"')
+                        idx += 1
+                    elif fld == "size" and ntype == "Box":
+                        bsz = (float(toks[idx]), float(toks[idx + 1]), float(toks[idx + 2]))
+                        idx += 3
+                    elif fld == "boundingObject":
+                        if toks[idx] == "DEF":
+                            idx += 2
+                        if toks[idx] == "USE":
+                            idx += 2
+                        else:
+                            idx += 1
+                            if idx < n and toks[idx] == "{":
+                                idx = skip(idx)
+                    elif fld == "children":
+                        if toks[idx] == "[":
+                            s = idx + 1
+                            e = skip(idx) - 1
+                            children_spans.append((s, e))
+                            idx = e + 1
+                    elif fld == "geometry":
+                        s = idx
+                        if toks[idx] == "DEF":
+                            idx += 2
+                        if toks[idx] == "USE":
+                            idx += 2
+                        else:
+                            idx += 1
+                            if idx < n and toks[idx] == "{":
+                                idx = skip(idx)
+                        geom_span = (s, idx)
+                    else:
+                        if idx < n and toks[idx] in ("{", "["):
+                            idx = skip(idx)
+                        elif idx < n and toks[idx] == "DEF":
+                            idx += 3
+                            if idx < n and toks[idx] == "{":
+                                idx = skip(idx)
+                        elif idx < n and toks[idx] == "USE":
+                            idx += 2
+                        else:
+                            while idx < n and toks[idx] != "}":
+                                if toks[idx] in ("{", "["):
+                                    idx = skip(idx)
+                                    break
+                                if re.match(r"^[a-z][A-Za-z0-9_]*$", toks[idx]):
+                                    break
+                                if (
+                                    re.match(r"^[A-Z]", toks[idx])
+                                    and toks[idx] not in ("TRUE", "FALSE")
+                                    and idx + 1 < n
+                                    and toks[idx + 1] == "{"
+                                ):
+                                    idx = skip(idx + 1)
+                                    break
+                                idx += 1
+                idx += 1
+                mt = mat_vec(pr, lt)
+                wt = (pt[0] + mt[0], pt[1] + mt[1], pt[2] + mt[2])
+                wr = mat_mul(pr, lr)
+                if ntype == "Box" and bsz is not None:
+                    boxes.append((name, wt, wr, bsz))
+                if geom_span is not None:
+                    walk(geom_span[0], wt, wr, name)
+                for cs, ce in children_spans:
+                    ci = cs
+                    while ci < ce:
+                        ci = walk(ci, wt, wr, name)
+                return idx
+
+            i = 0
+            while i < n:
+                if toks[i] == "EXTERNPROTO":
+                    i += 2
+                    continue
+                i = walk(i, (0.0, 0.0, 0.0), eye, "root")
+            return boxes
+
+        def box_faces(c, r, s):
+            h = (s[0] * 0.5, s[1] * 0.5, s[2] * 0.5)
+            axes = (
+                (r[0][0], r[1][0], r[2][0]),
+                (r[0][1], r[1][1], r[2][1]),
+                (r[0][2], r[1][2], r[2][2]),
+            )
+            out = []
+            for a in range(3):
+                u, v = (a + 1) % 3, (a + 2) % 3
+                for sg in (-1.0, 1.0):
+                    nrm = (sg * axes[a][0], sg * axes[a][1], sg * axes[a][2])
+                    cf = (
+                        c[0] + sg * h[a] * axes[a][0],
+                        c[1] + sg * h[a] * axes[a][1],
+                        c[2] + sg * h[a] * axes[a][2],
+                    )
+                    d = nrm[0] * cf[0] + nrm[1] * cf[1] + nrm[2] * cf[2]
+                    out.append((nrm, d, axes[u], axes[v], cf, h[u], h[v]))
+            return out
+
+        def face_overlap_area(f1, f2):
+            _, _, u1, v1, c1, hu1, hv1 = f1
+            _, _, u2, v2, c2, hu2, hv2 = f2
+            poly = []
+            for su, sv in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                px = c2[0] + su * hu2 * u2[0] + sv * hv2 * v2[0] - c1[0]
+                py = c2[1] + su * hu2 * u2[1] + sv * hv2 * v2[1] - c1[1]
+                pz = c2[2] + su * hu2 * u2[2] + sv * hv2 * v2[2] - c1[2]
+                poly.append((px * u1[0] + py * u1[1] + pz * u1[2], px * v1[0] + py * v1[1] + pz * v1[2]))
+
+            def clip(pts, pred, ix):
+                if not pts:
+                    return []
+                out = []
+                prev = pts[-1]
+                prev_in = pred(prev)
+                for cur in pts:
+                    cur_in = pred(cur)
+                    if cur_in:
+                        if not prev_in:
+                            out.append(ix(prev, cur))
+                        out.append(cur)
+                    elif prev_in:
+                        out.append(ix(prev, cur))
+                    prev, prev_in = cur, cur_in
+                return out
+
+            def fx(val):
+                return lambda a, b: (
+                    val,
+                    a[1] + ((val - a[0]) / (b[0] - a[0]) if abs(b[0] - a[0]) > 1e-12 else 0.0) * (b[1] - a[1]),
+                )
+
+            def fy(val):
+                return lambda a, b: (
+                    a[0] + ((val - a[1]) / (b[1] - a[1]) if abs(b[1] - a[1]) > 1e-12 else 0.0) * (b[0] - a[0]),
+                    val,
+                )
+
+            poly = clip(poly, lambda p: p[0] >= -hu1, fx(-hu1))
+            poly = clip(poly, lambda p: p[0] <= hu1, fx(hu1))
+            poly = clip(poly, lambda p: p[1] >= -hv1, fy(-hv1))
+            poly = clip(poly, lambda p: p[1] <= hv1, fy(hv1))
+            if len(poly) < 3:
+                return 0.0
+            area = 0.0
+            for k in range(len(poly)):
+                x1, y1 = poly[k]
+                x2, y2 = poly[(k + 1) % len(poly)]
+                area += x1 * y2 - x2 * y1
+            return abs(area) * 0.5
+
+        with mock.patch.object(generate.works, "batch_trim", lambda parts: parts):
+            for world in generate.MISSION_WORLDS:
+                with self.subTest(world=world):
+                    wbt, _ = generate.build_mission_world(world, seed=7, tex_url="textures")
+                    boxes = parse_visual_boxes(wbt)
+                    aabbs = []
+                    for _, c, r, s in boxes:
+                        hx = 0.5 * (abs(r[0][0]) * s[0] + abs(r[0][1]) * s[1] + abs(r[0][2]) * s[2])
+                        hy = 0.5 * (abs(r[1][0]) * s[0] + abs(r[1][1]) * s[1] + abs(r[1][2]) * s[2])
+                        hz = 0.5 * (abs(r[2][0]) * s[0] + abs(r[2][1]) * s[1] + abs(r[2][2]) * s[2])
+                        aabbs.append((c[0] - hx, c[0] + hx, c[1] - hy, c[1] + hy, c[2] - hz, c[2] + hz))
+                    faces = [box_faces(c, r, s) for _, c, r, s in boxes]
+                    overlaps = []
+                    for i in range(len(boxes)):
+                        ai = aabbs[i]
+                        for j in range(i + 1, len(boxes)):
+                            aj = aabbs[j]
+                            if (
+                                ai[1] + 0.01 < aj[0]
+                                or aj[1] + 0.01 < ai[0]
+                                or ai[3] + 0.01 < aj[2]
+                                or aj[3] + 0.01 < ai[2]
+                                or ai[5] + 0.01 < aj[4]
+                                or aj[5] + 0.01 < ai[4]
+                            ):
+                                continue
+                            for f1 in faces[i]:
+                                for f2 in faces[j]:
+                                    if (
+                                        f1[0][0] * f2[0][0] + f1[0][1] * f2[0][1] + f1[0][2] * f2[0][2] < 0.999
+                                        or abs(f1[1] - f2[1]) > 0.003
+                                    ):
+                                        continue
+                                    if f1[0][2] < -0.999 and abs(f1[1]) < 0.02:
+                                        continue
+                                    if face_overlap_area(f1, f2) > 1e-4:
+                                        overlaps.append((boxes[i][0], boxes[j][0], f1[0], round(f1[1], 3)))
+                    self.assertEqual(overlaps, [], f"coplanar z-fighting in {world}: {overlaps[:8]}")
+
 
 if __name__ == "__main__":
     unittest.main()

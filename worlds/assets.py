@@ -295,7 +295,7 @@ def shipping_container(name, center, yaw, color_rgb, length=6.0, width=2.45, hei
         for sy in (-hy + 0.08, hy - 0.08):
             posts.append(f"""    Pose {{
       translation {sx:.2f} {sy:.2f} 0
-      children [ Shape {{ appearance {trim_app} geometry Box {{ size 0.18 0.18 {height + 0.02:.2f} }} }} ]
+      children [ Shape {{ appearance {trim_app} geometry Box {{ size 0.18 0.18 {height - 0.02:.2f} }} }} ]
     }}""")
     # Door perimeter and paired locking bars on the loading end.
     for offset in (-0.38, -0.13, 0.13, 0.38):
@@ -334,15 +334,15 @@ def pallet_rack_bay(name, center, length=4.4, depth=1.35, height=3.8, yaw=0.0, t
     for px in (-hx + 0.06, 0.0, hx - 0.06):
         for py in (-hy + 0.06, hy - 0.06):
             parts.append(f"""    Pose {{
-      translation {px:.2f} {py:.2f} {height / 2:.2f}
+      translation {px:.3f} {py:.3f} {height / 2:.3f}
       children [ Shape {{ appearance {upright_app} geometry Box {{ size 0.10 0.10 {height:.2f} }} }} ]
     }}""")
-    # Horizontal shelf beams + cargo boxes on 3 tiers
+    # Horizontal shelf beams (inset cleanly inside uprights to prevent coplanar z-fighting) + cargo boxes on 3 tiers
     for tier, z_beam in enumerate((0.16, 1.48, 2.76)):
-        for py in (-hy + 0.05, hy - 0.05):
+        for py in (-hy + 0.06, hy - 0.06):
             parts.append(f"""    Pose {{
-      translation 0 {py:.2f} {z_beam:.2f}
-      children [ Shape {{ appearance {beam_app} geometry Box {{ size {length:.2f} 0.08 0.12 }} }} ]
+      translation 0 {py:.3f} {z_beam:.3f}
+      children [ Shape {{ appearance {beam_app} geometry Box {{ size {length - 0.12:.3f} 0.06 0.12 }} }} ]
     }}""")
         for slot, sx in enumerate((-length * 0.26, length * 0.26)):
             box_h = 0.96 if tier < 2 else 0.80
@@ -565,8 +565,8 @@ def conveyor_bench(name, base_pos, length=11.0, width=1.0, height=0.85, yaw=0.0,
     leg_h = height - 0.18
     parts = [
         f"""    Pose {{
-      translation 0 0 {height - 0.08:.3f}
-      children [ Shape {{ appearance {belt_app} geometry Box {{ size {length - 0.08:.2f} {width - 0.10:.2f} 0.08 }} }} ]
+      translation 0 0 {height - 0.06:.3f}
+      children [ Shape {{ appearance {belt_app} geometry Box {{ size {length - 0.08:.2f} {width - 0.12:.2f} 0.08 }} }} ]
     }}""",
         f"""    Pose {{
       translation 0 0 {height - 0.15:.3f}
@@ -575,8 +575,8 @@ def conveyor_bench(name, base_pos, length=11.0, width=1.0, height=0.85, yaw=0.0,
     ]
     for side in (-1.0, 1.0):
         parts.append(f"""    Pose {{
-      translation 0 {side * (width * 0.5 - 0.03):.3f} {height - 0.05:.3f}
-      children [ Shape {{ appearance {rail_app} geometry Box {{ size {length:.2f} 0.05 0.12 }} }} ]
+      translation 0 {side * (width * 0.5 - 0.03):.3f} {height - 0.035:.3f}
+      children [ Shape {{ appearance {rail_app} geometry Box {{ size {length - 0.04:.2f} 0.05 0.11 }} }} ]
     }}""")
     for i in range(n_legs):
         lx = -0.5 * length + 0.35 + i * (length - 0.70) / max(1, n_legs - 1)
