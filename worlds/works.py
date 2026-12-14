@@ -466,44 +466,74 @@ def tank_farm(tex):
 
 
 def grasses(seed, patches):
-    """Clustered tussocks. Batch the double-sided blades by colour, without shadow volumes."""
+    """Clustered 3D sedge tussocks with finite-width solid blades and upward-blended normals."""
     rng = random.Random(seed)
     rnd = rng.random
     cos = math.cos
     sin = math.sin
     sqrt = math.sqrt
     tau = 2.0 * PI
-    blades = ([], [], [])
+    blades = (([], []), ([], []), ([], []))
     for cx, cy, rx, ry in patches:
-        for _ in range(int(18 * rx * ry)):
+        for _ in range(max(4, int(10 * rx * ry))):
             r = sqrt(rnd())
-            a = rnd() * tau
-            x = cx + rx * r * cos(a)
-            y = cy + ry * r * sin(a)
-            h = (0.18 + 0.38 * rnd()) * (1.0 - 0.5 * r)
-            for _ in range(9):
-                a = rnd() * tau
+            a0 = rnd() * tau
+            x = cx + rx * r * cos(a0)
+            y = cy + ry * r * sin(a0)
+            h = (0.16 + 0.28 * rnd()) * (1.0 - 0.45 * r)
+            base_ang = rnd() * tau
+            for k in range(5):
+                a = base_ang + (k + 0.65 * (rnd() - 0.5)) * (tau / 5.0)
                 dx = cos(a)
                 dy = sin(a)
-                w = 0.012 + 0.024 * rnd()
-                lean = (0.16 + 0.74 * rnd()) * h
-                bx = x + dx * 0.06
-                by = y + dy * 0.06
-                tips = blades[int(rnd() * 3)]
-                hz = h * (0.58 + 0.42 * rnd())
-                tips.append(
-                    f"{bx - w * dy:.2f} {by + w * dx:.2f} 0.00, {bx + w * dy:.2f} {by - w * dx:.2f} 0.00, {bx + dx * lean:.2f} {by + dy * lean:.2f} {hz:.2f}"
+                # Right-handed local basis: u = (dx, dy) along lean, v = (-dy, dx) lateral.
+                w = 0.036 + 0.022 * rnd()
+                t = 0.024 + 0.014 * rnd()
+                wt = 0.42 * w
+                tt = 0.42 * t
+                lean = (0.18 + 0.55 * rnd()) * h
+                bx = x + dx * 0.07
+                by = y + dy * 0.07
+                tx = bx + dx * lean
+                ty = by + dy * lean
+                hz = h * (0.64 + 0.36 * rnd())
+                pts, nrms = blades[int(rnd() * 3)]
+                # 3-sided solid tapered prism rooted below z=0 (no coplanar double-sided faces or 0-width needle tips).
+                pts.append(
+                    f"{bx - t * dx:.2f} {by - t * dy:.2f} -0.02, "
+                    f"{bx + 0.35 * t * dx + w * dy:.2f} {by + 0.35 * t * dy - w * dx:.2f} -0.02, "
+                    f"{bx + 0.35 * t * dx - w * dy:.2f} {by + 0.35 * t * dy + w * dx:.2f} -0.02, "
+                    f"{tx - tt * dx:.2f} {ty - tt * dy:.2f} {hz:.2f}, "
+                    f"{tx + 0.35 * tt * dx + wt * dy:.2f} {ty + 0.35 * tt * dy - wt * dx:.2f} {hz:.2f}, "
+                    f"{tx + 0.35 * tt * dx - wt * dy:.2f} {ty + 0.35 * tt * dy + wt * dx:.2f} {hz:.2f}"
+                )
+                # Soft upward-hemisphere normals eliminate harsh sunlit/dark side strobing across blades.
+                n0x, n0y = -0.26 * dx, -0.26 * dy
+                n1x, n1y = 0.14 * dx + 0.22 * dy, 0.14 * dy - 0.22 * dx
+                n2x, n2y = 0.14 * dx - 0.22 * dy, 0.14 * dy + 0.22 * dx
+                ntx, nty = 0.16 * dx, 0.16 * dy
+                nrms.append(
+                    f"{n0x:.2f} {n0y:.2f} 0.96, {n1x:.2f} {n1y:.2f} 0.96, {n2x:.2f} {n2y:.2f} 0.96, "
+                    f"{ntx:.2f} {nty:.2f} 0.98, {ntx:.2f} {nty:.2f} 0.98, {ntx:.2f} {nty:.2f} 0.98"
                 )
     parts = []
-    for pts, color in zip(blades, ((0.32, 0.34, 0.16), (0.46, 0.45, 0.21), (0.23, 0.29, 0.16))):
+    for (pts, nrms), color in zip(blades, ((0.26, 0.31, 0.15), (0.34, 0.37, 0.18), (0.20, 0.26, 0.14))):
         if not pts:
             continue
         coords = ", ".join(pts)
-        faces = " ".join(f"{i} {i + 1} {i + 2} -1 {i + 2} {i + 1} {i} -1" for i in range(0, len(pts) * 3, 3))
+        normals = ", ".join(nrms)
+        faces = " ".join(
+            f"{i} {i + 1} {i + 4} {i + 3} -1 "
+            f"{i + 1} {i + 2} {i + 5} {i + 4} -1 "
+            f"{i + 2} {i} {i + 3} {i + 5} -1 "
+            f"{i + 3} {i + 4} {i + 5} -1"
+            for i in range(0, len(pts) * 6, 6)
+        )
         parts.append(f"""Shape {{
-  appearance {pbr("", color=color)}
+  appearance {pbr("", color=color, roughness=0.95)}
   geometry IndexedFaceSet {{
     coord Coordinate {{ point [ {coords} ] }}
+    normal Normal {{ vector [ {normals} ] }}
     coordIndex [ {faces} ]
   }}
   castShadows FALSE
