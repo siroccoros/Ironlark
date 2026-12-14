@@ -880,9 +880,9 @@ struct AutonomyProcStats {
   int64_t max_fds = 0;
 };
 
-void sample_descendant_autonomy(pid_t root_pid, AutonomyProcStats &acc) {
+pid_t find_descendant_autonomy(pid_t root_pid) {
   DIR *d = opendir("/proc");
-  if (!d) return;
+  if (!d) return -1;
   std::map<pid_t, pid_t> ppid_of;
   std::vector<pid_t> candidates;
   while (auto *ent = readdir(d)) {
@@ -902,48 +902,47 @@ void sample_descendant_autonomy(pid_t root_pid, AutonomyProcStats &acc) {
   }
   closedir(d);
 
-  static const double clk_tck = static_cast<double>(std::max<long>(1, ::sysconf(_SC_CLK_TCK)));
   for (pid_t p : candidates) {
-    // Walk ppid chain to ensure this ironlark-autonomy belongs to THIS flight worker.
-    bool is_desc = false;
     pid_t cur = p;
     for (int hop = 0; hop < 16 && cur > 1; ++hop) {
-      if (cur == root_pid) {
-        is_desc = true;
-        break;
-      }
+      if (cur == root_pid) return p;
       auto it = ppid_of.find(cur);
       if (it == ppid_of.end() || it->second == cur) break;
       cur = it->second;
     }
-    if (!is_desc) continue;
+  }
+  return -1;
+}
 
-    std::string pdir = "/proc/" + std::to_string(p);
-    std::string smaps = read_file(pdir + "/smaps_rollup");
-    if (auto pos = smaps.find("Pss:"); pos != std::string::npos) {
-      acc.peak_pss_kb = std::max<int64_t>(acc.peak_pss_kb, std::strtoll(smaps.c_str() + pos + 4, nullptr, 10));
-    }
-    std::string status = read_file(pdir + "/status");
-    if (auto pos = status.find("Threads:"); pos != std::string::npos) {
-      acc.max_threads = std::max<int64_t>(acc.max_threads, std::strtoll(status.c_str() + pos + 8, nullptr, 10));
-    }
-    if (DIR *fd_d = opendir((pdir + "/fd").c_str())) {
-      int64_t fds = 0;
-      while (auto *e = readdir(fd_d)) {
-        if (e->d_name[0] != '.') ++fds;
-      }
-      closedir(fd_d);
-      acc.max_fds = std::max(acc.max_fds, fds);
-    }
-    std::string stat = read_file(pdir + "/stat");
-    if (auto rparen = stat.rfind(')'); rparen != std::string::npos && rparen + 2 < stat.size()) {
-      unsigned long long utime = 0, stime = 0;
-      if (std::sscanf(stat.c_str() + rparen + 2, "%*c %*d %*d %*d %*d %*d %*u %*lu %*lu %*lu %*lu %llu %llu", &utime,
-                      &stime) == 2) {
-        acc.cpu_s = std::max(acc.cpu_s, static_cast<double>(utime + stime) / clk_tck);
-      }
+bool sample_autonomy_pid(pid_t p, AutonomyProcStats &acc) {
+  static const double clk_tck = static_cast<double>(std::max<long>(1, ::sysconf(_SC_CLK_TCK)));
+  std::string pdir = "/proc/" + std::to_string(p);
+  std::string stat = read_file(pdir + "/stat");
+  if (stat.empty()) return false;
+  if (auto rparen = stat.rfind(')'); rparen != std::string::npos && rparen + 2 < stat.size()) {
+    unsigned long long utime = 0, stime = 0;
+    if (std::sscanf(stat.c_str() + rparen + 2, "%*c %*d %*d %*d %*d %*d %*u %*lu %*lu %*lu %*lu %llu %llu", &utime,
+                    &stime) == 2) {
+      acc.cpu_s = std::max(acc.cpu_s, static_cast<double>(utime + stime) / clk_tck);
     }
   }
+  std::string smaps = read_file(pdir + "/smaps_rollup");
+  if (auto pos = smaps.find("Pss:"); pos != std::string::npos) {
+    acc.peak_pss_kb = std::max<int64_t>(acc.peak_pss_kb, std::strtoll(smaps.c_str() + pos + 4, nullptr, 10));
+  }
+  std::string status = read_file(pdir + "/status");
+  if (auto pos = status.find("Threads:"); pos != std::string::npos) {
+    acc.max_threads = std::max<int64_t>(acc.max_threads, std::strtoll(status.c_str() + pos + 8, nullptr, 10));
+  }
+  if (DIR *fd_d = opendir((pdir + "/fd").c_str())) {
+    int64_t fds = 0;
+    while (auto *e = readdir(fd_d)) {
+      if (e->d_name[0] != '.') ++fds;
+    }
+    closedir(fd_d);
+    acc.max_fds = std::max(acc.max_fds, fds);
+  }
+  return true;
 }
 
 struct FlightCase {
@@ -998,6 +997,8 @@ FlightOutcome run_one_flight(const fs::path &root, const FlightCase &fc, int ins
   int rc = -1;
   if (child > 0) {
     int st = 0;
+    pid_t autonomy_pid = -1;
+    bool autonomy_done = false;
     for (;;) {
       pid_t w = ::waitpid(child, &st, WNOHANG);
       if (w == child) {
@@ -1005,8 +1006,15 @@ FlightOutcome run_one_flight(const fs::path &root, const FlightCase &fc, int ins
         break;
       }
       if (w < 0) break;
-      sample_descendant_autonomy(child, out.proc);
-      ::usleep(50000);
+      if (!autonomy_done) {
+        if (autonomy_pid <= 0) {
+          autonomy_pid = find_descendant_autonomy(child);
+        }
+        if (autonomy_pid > 0 && !sample_autonomy_pid(autonomy_pid, out.proc)) {
+          autonomy_done = true;
+        }
+      }
+      ::usleep(100000);
     }
   }
   std::string log = read_file(log_path);
@@ -1482,11 +1490,11 @@ int main(int argc, char **argv) {
         if (fo.proc.peak_pss_kb > 0) {
           if (fb.has("autonomy_peak_pss_kb_max")) {
             tc.check_max_i64(fc.key + " autonomy_peak_pss_kb", fo.proc.peak_pss_kb,
-                             fb.at("autonomy_peak_pss_kb_max").as_i64() + (ci_mode ? 8192 : 0));
+                             fb.at("autonomy_peak_pss_kb_max").as_i64() + (ci_mode ? 4096 : 0));
           }
           if (fb.has("autonomy_cpu_s_max")) {
             tc.check_max_dbl(fc.key + " autonomy_cpu_s", fo.proc.cpu_s,
-                             fb.at("autonomy_cpu_s_max").as_num() * (ci_mode ? 2.5 : 1.0));
+                             fb.at("autonomy_cpu_s_max").as_num() * (ci_mode ? 1.6 : 1.0));
           }
           if (fb.has("autonomy_max_threads_max")) {
             tc.check_max_i64(fc.key + " autonomy_max_threads", fo.proc.max_threads,
