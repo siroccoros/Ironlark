@@ -1,40 +1,40 @@
 {
   "allocs": {
-    "astar_shortcut_bytes": 1200,
-    "astar_shortcut_count": 3,
+    "astar_shortcut_bytes": 96,
+    "astar_shortcut_count": 1,
     "lio_icp_bytes": 0,
     "lio_icp_count": 0,
     "map_clear2d_bytes": 0,
     "map_clear2d_count": 0,
-    "occ_frontiers_bytes": 576,
-    "occ_frontiers_count": 2,
+    "occ_frontiers_bytes": 288,
+    "occ_frontiers_count": 1,
     "occ_inflate_bytes": 0,
     "occ_inflate_count": 0,
     "occ_slice2d_bytes": 0,
     "occ_slice2d_count": 0,
     "occ_update_bytes": 0,
     "occ_update_count": 0,
-    "traj_build_bytes": 1662216,
-    "traj_build_count": 62
+    "traj_build_bytes": 87552,
+    "traj_build_count": 14
   },
   "bench": {
-    "astar_shortcut_us": 65.0,
-    "lio_icp_us": 745.0,
-    "map_clear2d_us": 585.0,
-    "occ_frontiers_us": 355.0,
-    "occ_inflate_us": 1105.0,
-    "occ_slice2d_us": 565.0,
-    "occ_update_us": 410.0,
-    "traj_build_us": 730.0
+    "astar_shortcut_us": 54.9,
+    "lio_icp_us": 745,
+    "map_clear2d_us": 581.5,
+    "occ_frontiers_us": 323.8,
+    "occ_inflate_us": 992.6,
+    "occ_slice2d_us": 562.5,
+    "occ_update_us": 379.5,
+    "traj_build_us": 663.8
   },
   "elf": {
     "autonomy/ironlark-autonomy": {
       "dt_needed_count": 4,
-      "eh_frame_bytes": 43024,
+      "eh_frame_bytes": 41304,
       "exported_dynsyms": 1,
-      "file_bytes": 512240,
+      "file_bytes": 503168,
       "rela_dyn_bytes": 1424,
-      "text_bytes": 434886
+      "text_bytes": 427542
     },
     "controllers/flight_bridge/flight_bridge": {
       "dt_needed_count": 5,
@@ -157,7 +157,7 @@
       "autonomy_max_threads_max": 5,
       "autonomy_peak_pss_kb_max": 48000,
       "frontiers_visited_min": 1,
-      "interior_free_volume_m3_min": 236.0,
+      "interior_free_volume_m3_min": 236,
       "jerk_xy_p95_max": 3.47,
       "lio_rmse_m_max": 0.08,
       "min_clearance_m_min": 1.78,

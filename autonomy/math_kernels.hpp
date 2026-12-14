@@ -1140,7 +1140,8 @@ inline int planner_shortcut(const float *grid, const uint8_t *inflated, int nx, 
     return line_is_clear_impl(grid, inflated, nx, ny, nz, origin, res, a, b, allow_unknown);
   };
 
-  std::vector<std::array<double, 3>> out;
+  thread_local std::vector<std::array<double, 3>> out;
+  out.clear();
   out.reserve(static_cast<size_t>(n_wp));
   out.push_back({waypoints[0], waypoints[1], waypoints[2]});
 
@@ -1186,7 +1187,8 @@ inline int planner_shortcut(const float *grid, const uint8_t *inflated, int nx, 
       }
       if (!moved) break;
     }
-    std::vector<std::array<double, 3>> cleaned;
+    thread_local std::vector<std::array<double, 3>> cleaned;
+    cleaned.clear();
     cleaned.reserve(out.size());
     cleaned.push_back(out[0]);
     size_t idx = 0;
