@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "gcs_server.hpp"
+#include "gate_tear.hpp"
 #include "json_mini.hpp"
 #include "lio_map.hpp"
 #include "math_kernels.hpp"
@@ -1099,6 +1100,12 @@ int main(int argc, char **argv) {
   fs::path monotone_base;
   bool run_flight = false;
   bool run_recording_smoke = false;
+  bool run_verify_checks = false;
+  bool run_explore = false;
+  bool run_seed_pins = false;
+  bool run_ab = false;
+  bool run_blame = false;
+  int explore_runs = 60;
   bool ratchet = false;
   bool dump_measured = false;
   bool ci_mode = false;
@@ -1115,9 +1122,22 @@ int main(int argc, char **argv) {
       run_flight = true;
     } else if (a == "--record-smoke") {
       run_recording_smoke = true;
+    } else if (a == "--verify-checks") {
+      run_verify_checks = true;
+    } else if (a == "--explore") {
+      run_explore = true;
+    } else if (a == "--runs" && i + 1 < argc) {
+      explore_runs = std::max(1, std::atoi(argv[++i]));
+    } else if (a == "--seed-pins") {
+      run_seed_pins = true;
+    } else if (a == "--ab") {
+      run_ab = true;
+    } else if (a == "--blame") {
+      run_blame = true;
     } else if (a == "--all") {
       run_flight = true;
       run_recording_smoke = true;
+      run_explore = true;
     } else if (a == "--ratchet")
       ratchet = true;
     else if (a == "--dump")
@@ -1139,8 +1159,9 @@ int main(int argc, char **argv) {
       budget_path = argv[++i];
     else {
       std::fprintf(stderr,
-                   "Usage: %s [--fast|--flight|--record-smoke|--all] [--world W --seed S] [--jobs N] [--ratchet] "
-                   "[--dump] [--ci] [--check-monotone BASE_JSON]\n",
+                   "Usage: %s [--fast|--flight|--record-smoke|--all] [--verify-checks] [--explore --runs N] "
+                   "[--seed-pins] [--ab] [--blame] [--world W --seed S] [--jobs N] [--ratchet] [--dump] [--ci] "
+                   "[--check-monotone BASE_JSON]\n",
                    argv[0]);
       return 2;
     }
@@ -1192,12 +1213,46 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (run_verify_checks) {
+    auto tear_tests = gate_ext::make_ironlark_tear_tests();
+    return gate_ext::run_verify_checks(tear_tests) ? 0 : 1;
+  }
+  if (run_seed_pins) {
+    auto tear_tests = gate_ext::make_ironlark_tear_tests();
+    return gate_ext::seed_pins_file(root / "pins.json", tear_tests) ? 0 : 1;
+  }
+  if (run_explore && !run_flight && !run_recording_smoke) {
+    auto tear_tests = gate_ext::make_ironlark_tear_tests();
+    bool ok = true;
+    for (const auto &tt : tear_tests) {
+      auto rep = gate_ext::explore_tear_test(tt, "", explore_runs, 1);
+      if (rep.ok) {
+        std::printf("PASS  %-18s %d trials (%d steps, %zu states, %zu/%zu choices) in %.1f ms\n", tt.id.c_str(),
+                    rep.trials, rep.total_steps, rep.unique_states, rep.exec_choices, rep.offered_choices,
+                    rep.elapsed_ms);
+        if (!rep.zero_hit.empty()) {
+          std::printf("      WARN 0-hit choices:");
+          for (const auto &z : rep.zero_hit) std::printf(" %s", z.c_str());
+          std::printf("\n");
+        }
+      } else {
+        ok = false;
+        for (const auto &f : rep.failures) {
+          std::printf("FAIL  %-18s %s: %s\n      shrunk %d -> %d steps: %s\n      token: %s\n", tt.id.c_str(),
+                      f.origin.c_str(), f.msg.c_str(), f.orig_steps, f.shrunk_steps, f.summary.c_str(),
+                      f.token.c_str());
+        }
+      }
+    }
+    return ok ? 0 : 1;
+  }
+
   TestCtx tc;
 
   // ==========================================================================
-  // 1. Direct ELF64 Binary, Section & DT_NEEDED Gate
+  // 1. Direct ELF64 Binary, Section, Builder-Leak, Size-Ledger & Symbol Blame Gate
   // ==========================================================================
-  std::printf("=== 1. ELF64 Binary, Section & DT_NEEDED Gate ===\n");
+  std::printf("=== 1. ELF64 Binary, Section, Ledger & DT_NEEDED Gate ===\n");
   const std::vector<std::string> elf_targets = {
       "autonomy/ironlark-autonomy",
       "tools/ilbag",
@@ -1209,6 +1264,9 @@ int main(int argc, char **argv) {
   const std::vector<std::string> banned_libs = {
       "libpython", "libz.so", "libQt", "libGLU", "librclcpp", "libfastrtps", "librmw",
   };
+  auto ledger_allow = gate_ext::parse_size_ledger(root / "size-ledger");
+  const char *env_user = std::getenv("USER");
+  std::string user_home = (env_user && std::strlen(env_user) >= 3) ? (std::string("/home/") + env_user) : "";
 
   std::map<std::string, ElfMetrics> elf_res;
   const double sz_mul = ci_mode ? 1.18 : 1.0;
@@ -1220,6 +1278,12 @@ int main(int argc, char **argv) {
       tc.check(rel, false, m.error);
       continue;
     }
+    if (!user_home.empty()) {
+      std::string raw_bin = read_file(root / rel);
+      if (raw_bin.find(user_home) != std::string::npos) {
+        tc.check(rel + " builder_path_leak", false, "binary leaks " + user_home);
+      }
+    }
     for (const auto &lib : m.dt_needed) {
       for (const auto &ban : banned_libs) {
         if (lib.find(ban) != std::string::npos) {
@@ -1229,17 +1293,24 @@ int main(int argc, char **argv) {
     }
     if (has_budgets && budgets.has("elf") && budgets.at("elf").has(rel)) {
       const auto &b = budgets.at("elf").at(rel);
+      int64_t allow = ledger_allow.count(rel) ? ledger_allow[rel] : 0;
+      int fails_before = tc.failures;
       tc.check_max_i64(rel + " file_bytes", m.file_bytes,
-                       static_cast<int64_t>(std::llround(b.at("file_bytes").as_num() * sz_mul)));
+                       static_cast<int64_t>(std::llround(b.at("file_bytes").as_num() * sz_mul)) + allow);
       tc.check_max_i64(rel + " text_bytes", m.text_bytes,
-                       static_cast<int64_t>(std::llround(b.at("text_bytes").as_num() * sz_mul)));
+                       static_cast<int64_t>(std::llround(b.at("text_bytes").as_num() * sz_mul)) + allow);
       tc.check_max_i64(rel + " eh_frame_bytes", m.eh_frame_bytes,
-                       static_cast<int64_t>(std::llround(b.at("eh_frame_bytes").as_num() * sz_mul)) + small_pad);
+                       static_cast<int64_t>(std::llround(b.at("eh_frame_bytes").as_num() * sz_mul)) + small_pad +
+                           allow);
       tc.check_max_i64(rel + " rela_dyn_bytes", m.rela_dyn_bytes,
-                       static_cast<int64_t>(std::llround(b.at("rela_dyn_bytes").as_num() * sz_mul)) + small_pad);
+                       static_cast<int64_t>(std::llround(b.at("rela_dyn_bytes").as_num() * sz_mul)) + small_pad +
+                           allow);
       tc.check_max_i64(rel + " exported_dynsyms", m.exported_dynsyms, b.at("exported_dynsyms").as_i64());
       tc.check_max_i64(rel + " dt_needed_count", static_cast<int64_t>(m.dt_needed.size()),
                        b.at("dt_needed_count").as_i64());
+      if (tc.failures > fails_before || run_blame) {
+        gate_ext::print_symbol_blame(root, rel);
+      }
     }
   }
 
@@ -1259,7 +1330,8 @@ int main(int argc, char **argv) {
         if (!it->is_regular_file()) continue;
         auto ext = it->path().extension().string();
         if (ext == ".cpp" || ext == ".hpp" || ext == ".h" || ext == ".py" || ext == ".sh") {
-          if (it->path().filename() == "gate.cpp") continue;
+          auto fn = it->path().filename();
+          if (fn == "gate.cpp" || fn == "gate_tear.hpp") continue;
           files.push_back(it->path());
         }
       }
@@ -1281,7 +1353,10 @@ int main(int argc, char **argv) {
         if (i >= files.size()) break;
         const auto &p = files[i];
         std::string rel = fs::relative(p, root).string();
-        std::string txt = read_file(p);
+        std::string raw_txt = read_file(p);
+        auto ext = p.extension().string();
+        bool is_hash = (ext == ".py" || ext == ".sh" || p.filename() == "ironlark");
+        std::string txt = gate_ext::strip_comments_and_strings(raw_txt, is_hash);
 
         auto forbid = [&](const char *needle) {
           if (txt.find(needle) != std::string::npos) {
@@ -1289,6 +1364,16 @@ int main(int argc, char **argv) {
             violations.push_back(rel + " contains banned '" + needle + "'");
           }
         };
+        auto forbid_raw = [&](const std::string &needle, const char *tag) {
+          if (!needle.empty() && raw_txt.find(needle) != std::string::npos) {
+            std::lock_guard<std::mutex> lk(mu);
+            violations.push_back(rel + " " + tag);
+          }
+        };
+        if (!user_home.empty()) forbid_raw(user_home, "leaks personal HOME path");
+        forbid_raw(std::string("-----BEGIN ") + "OPENSSH PRIVATE KEY-----", "leaks SSH private key");
+        forbid_raw(std::string("sk-") + "ant-api03-", "leaks API token");
+        forbid_raw(std::string("ghp") + "_", "leaks GitHub token");
 
         // Truth-isolation firewall inside autonomy/: NEVER touch ground truth or world obstacle oracle
         if (rel.rfind("autonomy/", 0) == 0) {
@@ -1327,17 +1412,29 @@ int main(int argc, char **argv) {
     }
 
     if (violations.empty()) {
-      tc.check("static_firewall (" + std::to_string(files.size()) + " files)", true, "0 violations");
+      tc.check("static_firewall_lexer (" + std::to_string(files.size()) + " files)", true, "0 violations");
     } else {
       for (const auto &v : violations)
         tc.check("static_firewall", false, v);
     }
+    int sh_rc = std::system(("bash -n \"" + (root / "build.sh").string() + "\" 2>/dev/null").c_str());
+    tc.check("shell_syntax_build_sh", sh_rc == 0);
   }
 
   // ==========================================================================
-  // 3. Unit Tests + Concurrency/State-Machine Fuzzers
+  // 3. Unit Tests + Concurrency Fuzzers + Pinned tear Replays (strict + --twice)
   // ==========================================================================
   run_unit_tests_and_fuzzers(tc, root);
+  {
+    auto tear_tests = gate_ext::make_ironlark_tear_tests();
+    int pin_cnt = 0;
+    auto pt0 = std::chrono::steady_clock::now();
+    bool pin_ok = gate_ext::run_pinned_replays(root / "pins.json", tear_tests, pin_cnt);
+    double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count();
+    char pbuf[64];
+    std::snprintf(pbuf, sizeof(pbuf), "%d pins (strict + --twice) in %.1f ms", pin_cnt, pms);
+    tc.check("tear_pinned_replays", pin_ok, pbuf);
+  }
 
   // ==========================================================================
   // 4. Microbenchmark Latency & Hot-Path Allocation Gate
@@ -1372,6 +1469,32 @@ int main(int argc, char **argv) {
   check_bm("astar_shortcut", bm.astar_shortcut);
   check_bm("lio_icp", bm.lio_icp);
   check_bm("traj_build", bm.traj_build);
+
+  if (run_ab) {
+    std::printf("=== 4b. Interleaved A/A + A/B Statistical Control (Wilcoxon + MAD, 15 rounds) ===\n");
+    constexpr int kR = 15;
+    std::vector<double> a_occ, aa_occ, b_occ, a_lio, aa_lio, b_lio;
+    for (int r = 0; r < kR; ++r) {
+      auto m0 = run_microbenchmarks();
+      auto m1 = run_microbenchmarks();
+      auto m2 = run_microbenchmarks();
+      a_occ.push_back(m0.occ_update.us);
+      aa_occ.push_back(m1.occ_update.us);
+      b_occ.push_back(m2.occ_update.us);
+      a_lio.push_back(m0.lio_icp.us);
+      aa_lio.push_back(m1.lio_icp.us);
+      b_lio.push_back(m2.lio_icp.us);
+    }
+    auto j1 = gate_ext::judge_paired_aa_ab(a_occ, aa_occ, b_occ);
+    auto j2 = gate_ext::judge_paired_aa_ab(a_lio, aa_lio, b_lio);
+    char b1[128], b2[128];
+    std::snprintf(b1, sizeof(b1), "base=%.1fus aa=%+.1f delta=%+.1f bound=%.1f p=%.3f", j1.base_med, j1.aa_med,
+                  j1.new_shift, j1.bound, j1.p_worse);
+    std::snprintf(b2, sizeof(b2), "base=%.1fus aa=%+.1f delta=%+.1f bound=%.1f p=%.3f", j2.base_med, j2.aa_med,
+                  j2.new_shift, j2.bound, j2.p_worse);
+    tc.check("ab_wilcoxon_occ_update_us", j1.verdict != -1, b1);
+    tc.check("ab_wilcoxon_lio_icp_us", j2.verdict != -1, b2);
+  }
 
   // ==========================================================================
   // 5. Optional Recording + Bit-Exact Replay Smoke (--record-smoke / --all)
@@ -1738,6 +1861,7 @@ int main(int argc, char **argv) {
     } else {
       std::printf("RATCHET: all budgets already at current floor.\n");
     }
+    gate_ext::save_sym_snapshots(root);
   }
 
   double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_all).count();

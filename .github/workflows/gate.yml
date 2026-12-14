@@ -54,8 +54,8 @@ jobs:
           git show "${{ github.event.pull_request.base.sha }}:budgets.json" > /tmp/base-budgets.json
           ./tools/ironlark-gate --check-monotone /tmp/base-budgets.json
 
-      - name: Run C++20 fast gate (ELF64, firewall, unit tests, fuzzers, microbenchmarks)
-        run: ./tools/ironlark-gate --fast --ci
+      - name: Run C++20 fast gate (ELF64, firewall, unit tests, fuzzers, pins, microbenchmarks)
+        run: ./tools/ironlark-gate --fast --ci && ./tools/ironlark-gate --verify-checks
 
       - name: Run world generator & mission evaluator checks
         run: python3 -m unittest tests/test_checks.py

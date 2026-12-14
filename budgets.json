@@ -20,7 +20,7 @@
   "bench": {
     "astar_shortcut_us": 54.9,
     "lio_icp_us": 745,
-    "map_clear2d_us": 581.5,
+    "map_clear2d_us": 576.9,
     "occ_frontiers_us": 323.8,
     "occ_inflate_us": 992.6,
     "occ_slice2d_us": 562.5,
@@ -30,11 +30,11 @@
   "elf": {
     "autonomy/ironlark-autonomy": {
       "dt_needed_count": 4,
-      "eh_frame_bytes": 41304,
+      "eh_frame_bytes": 40744,
       "exported_dynsyms": 1,
-      "file_bytes": 503168,
+      "file_bytes": 488392,
       "rela_dyn_bytes": 1424,
-      "text_bytes": 427542
+      "text_bytes": 412630
     },
     "controllers/flight_bridge/flight_bridge": {
       "dt_needed_count": 5,
