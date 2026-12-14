@@ -117,7 +117,7 @@ def truss(name, x, y, z, width, height, color, bays):
         parts.append(
             Trim(
                 (x - width / 2 + (i + 0.5) * span, y, z + height / 2),
-                (math.hypot(span, height), 0.18, 0.13),
+                (math.hypot(span, height), 0.16 if i % 2 else 0.18, 0.13),
                 color,
                 (-1 if i % 2 else 1) * math.atan2(height, span),
             )
@@ -134,7 +134,7 @@ def helipad():
             box(
                 f"pad_{i}_lane",
                 (x * 3.65, y * 3.65, 0.006),
-                (0.085, 7.4, 0.008),
+                (0.085, 7.20 if i % 2 else 7.4, 0.008),
                 PAINT,
                 yaw=a,
                 collide=False,
@@ -216,7 +216,7 @@ def street(tex):
         box("gallery", (0, 14.3, 6.25), (10.6, 2.4, 2.6), glass),
         box("gallery_sill", (0, 14.3, 4.98), (10.8, 2.55, 0.45), STEEL),
         box("gallery_cap", (0, 14.3, 7.58), (10.8, 2.7, 0.24), STEEL),
-        Trim((0, 13, 5.24), (10.8, 0.14, 0.14), OCHRE),
+        Trim((0, 13, 5.24), (10.84, 0.14, 0.14), OCHRE),
         plate(2, (-4.95, 21.49, 2.65), 0, 2.8, tex),
         box("deck_parapet", (0, 22, 5.57), (21.9, 0.32, 0.54), concrete),
         Trim((0, 21.53, 4.92), (20.9, 0.12, 0.46), TEAL),
@@ -237,13 +237,13 @@ def street(tex):
                 box(f"sidewalk_{i}", (x, y, 0.08), (w + 1.8, d + 2.7, 0.16), concrete),
                 Trim((x, front - 0.05, 1.45), (2.06, 0.1, 2.9), STEEL),
                 Trim((x, front - 0.13, 1.45), (1.8, 0.1, 2.5), TEAL),
-                Trim((x, front - 0.2, 1.45), (0.06, 0.06, 2.5), ZINC),
+                Trim((x, front - 0.2, 1.45), (0.06, 0.06, 2.46), ZINC),
                 box(f"entry_{i}", (x, front - 0.5, 3), (3.5, 1.15, 0.18), STEEL),
                 box(f"mill_hvac_{i}", (x + 1, y + 1, h + 0.95), (3.8, 3, 1.34), ZINC),
             ]
         )
         for dx in (-w * 0.42, w * 0.42):
-            parts.append(Trim((x + dx, front - 0.09, h / 2), (0.39, 0.24, h), concrete))
+            parts.append(Trim((x + dx, front - 0.09, (h - 0.04) / 2), (0.39, 0.24, h - 0.04), concrete))
     for x in (-16, -19):
         parts.append(cylinder(f"mill_stack_{x}", (x, 35, 10), 1.25, 20, brick, subdiv=28))
         for z in (14, 17, 19.7):
@@ -255,7 +255,7 @@ def street(tex):
     for x in (-3.95, 3.95):
         parts.append(Trim((x, 14.3, 0.007), (0.095, 10.5, 0.009), PAINT))
     for x in (-10.13, 10.13):
-        parts.append(Trim((x, 31, 1.36), (0.08, 17.6, 0.53), TEAL))
+        parts.append(Trim((x, 31, 1.36), (0.08, 17.4, 0.53), TEAL))
         for y in (26.7, 30.25, 33.75, 36.95):
             parts.append(box(f"wheel_stop_{x}_{y}", (x * 0.91, y, 0.09), (0.24, 1.8, 0.18), STEEL))
     return parts
@@ -523,7 +523,7 @@ def settling_pool(tex):
         parts.extend(
             [
                 box(f"pool_end_{side}", (28 + 6 * side, 28, 0.36), (0.38, 11.4, 0.72), curb),
-                box(f"pool_side_{side}", (28, 28 + 5.5 * side, 0.36), (11.64, 0.38, 0.72), curb),
+                box(f"pool_side_{side}", (28, 28 + 5.5 * side, 0.36), (11.60, 0.38, 0.72), curb),
                 box(f"walk_rail_{side}", (28, 26 + side * 0.86, 1.92), (13.9, 0.08, 0.08), OCHRE),
             ]
         )
@@ -588,12 +588,12 @@ def water_loop(tex):
     concrete = assets.app_proto("FormedConcrete", scale=(3, 1))
     # An intake pier and covered screen house serve the far bank.
     parts = [
-        box("intake_pier", (29, 35.68, 0.36), (7.25, 5.45, 0.72), concrete),
+        box("intake_pier", (29, 36.05, 0.36), (7.25, 4.70, 0.72), concrete),
         box("screen_house", (29, 36.22, 2.23), (6.1, 3.92, 3.02), TEAL),
         box("screen_canopy", (29, 35.8, 3.83), (6.75, 5.2, 0.2), STEEL),
         Trim((29, 34.22, 2.71), (5.86, 0.09, 1.28), pbr(tex, "glazing.png", scale=(5, 1))),
         Trim((29, 33.17, 3.82), (6.61, 0.08, 0.11), OCHRE),
-        Trim((32.03, 35.99, 1.84), (0.12, 1.15, 2.24), STEEL),
+        Trim((32.03, 35.99, 1.85), (0.12, 1.15, 2.22), STEEL),
     ]
     for i in range(3):
         parts.append(
@@ -616,7 +616,7 @@ def water_loop(tex):
     for i, (x, y, w, d) in enumerate(
         (
             (28, -34.9, 22, 0.36),
-            (39, -26.45, 0.36, 16.55),
+            (39, -26.45, 0.36, 16.50),
             (28, -18, 22, 0.36),
             (17, -21.5, 0.36, 6.64),
             (17, -32.14, 0.36, 5.16),
@@ -649,7 +649,7 @@ def silo_yard(tex):
         Trim((-20.98, -34.88, 2.08), (3.12, 4.54, 1.13), pbr(tex, "glazing.png", scale=(3, 1))),
         box("scale_roof", (-20.86, -34.88, 3.18), (3.92, 5.17, 0.24), roof),
         box("load_shed", (-30.5, -34.4, 6.34), (16.25, 6.92, 0.3), roof),
-        Trim((-30.5, -37.89, 6.23), (16.25, 0.1, 0.33), OCHRE),
+        Trim((-30.5, -37.89, 6.23), (16.29, 0.1, 0.33), OCHRE),
     ]
     for side in (-1, 1):
         parts.append(Trim((-17 + side * 1.67, -32, 0.22), (0.14, 11, 0.018), OCHRE))

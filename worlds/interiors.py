@@ -183,17 +183,17 @@ def pump_hall(tex):
             box("operator_windows", (36.96, -6.97, 2.94), (3.97, 5.26, 1.56), glass),
             box("operator_canopy", (36.75, -6.97, 3.85), (4.44, 5.42, 0.26), STEEL),
             Trim((34.505, -6.97, 3.85), (0.06, 5.39, 0.1), BULB),
-            Trim((34.91, -8.35, 2.39), (0.15, 1.24, 2.38), STEEL),
+            Trim((34.91, -8.35, 2.40), (0.15, 1.24, 2.36), STEEL),
             Trim((34.81, -8.35, 2.9), (0.06, 0.95, 0.86), glass),
         ]
     )
     for i in range(7):
         x, h = 32.25 + i * 0.37, (i + 1) * 1.2 / 7
         parts.append(box(f"operator_step_{i}", (x, -8.35, h / 2), (0.37, 1.55, h), STEEL))
-        parts.append(Trim((x - 0.18, -8.35, h - 0.035), (0.035, 1.54, 0.07), OCHRE))
+        parts.append(Trim((x - 0.18, -8.35, h - 0.027), (0.035, 1.54, 0.07), OCHRE))
         if i % 3 == 0:
             parts.append(Trim((x, -7.64, h + 0.5), (0.08, 0.08, 1), OCHRE))
-    parts.append(Trim((33.36, -7.64, 1.68), (2.78, 0.08, 0.09), OCHRE, -0.434))
+    parts.append(Trim((33.36, -7.64, 1.68), (2.78, 0.10, 0.09), OCHRE, -0.434))
     for y in (-2.38, 2.38):
         parts.append(Trim((29.42, y, 0.007), (15.54, 0.12, 0.01), OCHRE))
     for i in range(9):
@@ -263,8 +263,8 @@ def ore_station(tex, seed, direction):
       name "ore_conveyor"
       children [
         {Trim((0, 0, 0), (1.58, length, 0.33), IRON)}
-        {Trim((-0.83, 0, 0), (0.12, length, 0.58), OCHRE)}
-        {Trim((0.83, 0, 0), (0.12, length, 0.58), OCHRE)}
+        {Trim((-0.86, 0, 0), (0.12, length, 0.58), OCHRE)}
+        {Trim((0.86, 0, 0), (0.12, length, 0.58), OCHRE)}
       ]
       boundingObject Box {{ size 1.78 {length} 0.58 }}
     }}""")
