@@ -329,16 +329,25 @@ public:
     if (hi[0] < lo[0] || hi[1] < lo[1] || hi[2] < lo[2]) return {};
 
     const auto &inf = inflated_obstacles();
-    std::vector<double> vis_xy;
-    vis_xy.reserve(visited.size() * 2);
-    for (const auto &v : visited) {
-      vis_xy.push_back(v[0]);
-      vis_xy.push_back(v[1]);
+    thread_local std::vector<double> vis_xy;
+    vis_xy.clear();
+    if (!visited.empty()) {
+      vis_xy.reserve(visited.size() * 2);
+      for (const auto &v : visited) {
+        vis_xy.push_back(v[0]);
+        vis_xy.push_back(v[1]);
+      }
     }
-    std::vector<double> out_buf(static_cast<size_t>(top_k) * 3);
+    double stack_buf[64 * 3];
+    thread_local std::vector<double> heap_buf;
+    double *out_buf = stack_buf;
+    if (top_k > 64) {
+      heap_buf.resize(static_cast<size_t>(top_k) * 3);
+      out_buf = heap_buf.data();
+    }
     int n = kernels::occ_frontiers(grid.data(), inf.data(), nx, ny, nz, origin.data(), resolution, lo, hi,
                                    current_pos.data(), vis_xy.empty() ? nullptr : vis_xy.data(),
-                                   static_cast<int>(visited.size()), min_sep, top_k, out_buf.data());
+                                   static_cast<int>(visited.size()), min_sep, top_k, out_buf);
     std::vector<Vec3> out;
     out.reserve(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
@@ -403,14 +412,15 @@ inline std::vector<Vec3> shortcut_path(const OccupancyMap &occ, const std::vecto
                                        bool allow_unknown = true) {
   if (wps.size() <= 2) return wps;
   const auto &inf = occ.inflated_obstacles();
-  std::vector<double> in_flat(wps.size() * 3);
+  thread_local std::vector<double> in_flat, out_flat;
+  in_flat.resize(wps.size() * 3);
   for (size_t i = 0; i < wps.size(); ++i) {
     in_flat[i * 3 + 0] = wps[i][0];
     in_flat[i * 3 + 1] = wps[i][1];
     in_flat[i * 3 + 2] = wps[i][2];
   }
   int max_out = static_cast<int>(wps.size()) * 2 + 4;
-  std::vector<double> out_flat(static_cast<size_t>(max_out) * 3);
+  out_flat.resize(static_cast<size_t>(max_out) * 3);
   int n = kernels::planner_shortcut(occ.grid.data(), inf.data(), occ.nx, occ.ny, occ.nz, occ.origin.data(),
                                     occ.resolution, in_flat.data(), static_cast<int>(wps.size()), allow_unknown ? 1 : 0,
                                     out_flat.data(), max_out);
