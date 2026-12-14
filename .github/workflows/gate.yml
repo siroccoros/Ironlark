@@ -47,6 +47,13 @@ jobs:
           WEBOTS_HOME: ${{ github.workspace }}/webots
         run: ./build.sh
 
+      - name: Enforce monotone budgets.json ratchet vs base
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+          git show "${{ github.event.pull_request.base.sha }}:budgets.json" > /tmp/base-budgets.json
+          ./tools/ironlark-gate --check-monotone /tmp/base-budgets.json
+
       - name: Run C++20 fast gate (ELF64, firewall, unit tests, fuzzers, microbenchmarks)
         run: ./tools/ironlark-gate --fast --ci
 

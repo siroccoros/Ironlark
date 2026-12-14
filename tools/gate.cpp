@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -44,18 +45,97 @@ using kernels::Mat3;
 using kernels::Vec3;
 
 namespace {
+thread_local bool g_track_allocs = false;
+thread_local int64_t g_alloc_count = 0;
+thread_local int64_t g_alloc_bytes = 0;
+}  // namespace
+
+// Replaceable global new/delete instrumentation (gate binary only; 0 B added to production binaries).
+__attribute__((visibility("default"))) void *operator new(std::size_t sz) {
+  if (g_track_allocs) {
+    ++g_alloc_count;
+    g_alloc_bytes += static_cast<int64_t>(sz);
+  }
+  void *p = std::malloc(sz ? sz : 1);
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+__attribute__((visibility("default"))) void *operator new[](std::size_t sz) {
+  return ::operator new(sz);
+}
+__attribute__((visibility("default"))) void *operator new(std::size_t sz, std::align_val_t al) {
+  if (g_track_allocs) {
+    ++g_alloc_count;
+    g_alloc_bytes += static_cast<int64_t>(sz);
+  }
+  std::size_t a = std::max(static_cast<std::size_t>(al), sizeof(void *));
+  std::size_t bytes = sz ? ((sz + a - 1) / a) * a : a;
+  void *p = std::aligned_alloc(a, bytes);
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+__attribute__((visibility("default"))) void *operator new[](std::size_t sz, std::align_val_t al) {
+  return ::operator new(sz, al);
+}
+__attribute__((visibility("default"))) void *operator new(std::size_t sz, const std::nothrow_t &) noexcept {
+  if (g_track_allocs) {
+    ++g_alloc_count;
+    g_alloc_bytes += static_cast<int64_t>(sz);
+  }
+  return std::malloc(sz ? sz : 1);
+}
+__attribute__((visibility("default"))) void *operator new[](std::size_t sz, const std::nothrow_t &nt) noexcept {
+  return ::operator new(sz, nt);
+}
+__attribute__((visibility("default"))) void operator delete(void *p) noexcept {
+  std::free(p);
+}
+__attribute__((visibility("default"))) void operator delete[](void *p) noexcept {
+  std::free(p);
+}
+__attribute__((visibility("default"))) void operator delete(void *p, std::size_t) noexcept {
+  std::free(p);
+}
+__attribute__((visibility("default"))) void operator delete[](void *p, std::size_t) noexcept {
+  std::free(p);
+}
+__attribute__((visibility("default"))) void operator delete(void *p, std::align_val_t) noexcept {
+  std::free(p);
+}
+__attribute__((visibility("default"))) void operator delete[](void *p, std::align_val_t) noexcept {
+  std::free(p);
+}
+__attribute__((visibility("default"))) void operator delete(void *p, std::size_t, std::align_val_t) noexcept {
+  std::free(p);
+}
+__attribute__((visibility("default"))) void operator delete[](void *p, std::size_t, std::align_val_t) noexcept {
+  std::free(p);
+}
+
+namespace {
 
 std::string read_file(const fs::path &p) {
   FILE *fp = std::fopen(p.c_str(), "rb");
   if (!fp) return {};
-  std::fseek(fp, 0, SEEK_END);
-  long sz = std::ftell(fp);
-  std::rewind(fp);
   std::string out;
-  if (sz > 0) {
-    out.resize(static_cast<size_t>(sz));
-    size_t n = std::fread(out.data(), 1, out.size(), fp);
-    out.resize(n);
+  if (std::fseek(fp, 0, SEEK_END) == 0) {
+    long sz = std::ftell(fp);
+    if (sz > 0) {
+      std::rewind(fp);
+      out.resize(static_cast<size_t>(sz));
+      size_t n = std::fread(out.data(), 1, out.size(), fp);
+      out.resize(n);
+      std::fclose(fp);
+      return out;
+    }
+    std::rewind(fp);
+  }
+  // Virtual files (e.g. /proc/*) report size 0 on SEEK_END: stream directly.
+  char buf[8192];
+  for (;;) {
+    size_t n = std::fread(buf, 1, sizeof(buf), fp);
+    if (n == 0) break;
+    out.append(buf, n);
   }
   std::fclose(fp);
   return out;
@@ -651,23 +731,30 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
 }
 
 // ============================================================================
-// 3. Microbenchmark Latency Suite (Multi-Sample Median in Microseconds)
+// 3. Microbenchmark Latency & Hot-Path Heap Allocation Suite
 // ============================================================================
 
+struct KernelSample {
+  double us = 0.0;
+  int64_t alloc_count = 0;
+  int64_t alloc_bytes = 0;
+};
+
 struct BenchMetrics {
-  double occ_update_us = 0.0;
-  double occ_inflate_us = 0.0;
-  double map_clear2d_us = 0.0;
-  double occ_slice2d_us = 0.0;
-  double occ_frontiers_us = 0.0;
-  double astar_shortcut_us = 0.0;
-  double lio_icp_us = 0.0;
-  double traj_build_us = 0.0;
+  KernelSample occ_update;
+  KernelSample occ_inflate;
+  KernelSample map_clear2d;
+  KernelSample occ_slice2d;
+  KernelSample occ_frontiers;
+  KernelSample astar_shortcut;
+  KernelSample lio_icp;
+  KernelSample traj_build;
 };
 
 BenchMetrics run_microbenchmarks() {
   BenchMetrics bm;
-  auto bench = [](int warmup, int iters, auto &&fn) -> double {
+  auto bench = [](int warmup, int iters, auto &&fn) -> KernelSample {
+    g_track_allocs = false;
     for (int i = 0; i < warmup; ++i)
       fn();
     std::vector<double> samples;
@@ -677,7 +764,23 @@ BenchMetrics run_microbenchmarks() {
       fn();
       samples.push_back(now_us() - t0);
     }
-    return median(samples);
+    KernelSample ks;
+    ks.us = median(samples);
+    // Measure exact steady-state heap allocations per call (max of 3 post-warmup calls).
+    for (int i = 0; i < 3; ++i) {
+      g_alloc_count = 0;
+      g_alloc_bytes = 0;
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      g_track_allocs = true;
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      fn();
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      g_track_allocs = false;
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      ks.alloc_count = std::max(ks.alloc_count, g_alloc_count);
+      ks.alloc_bytes = std::max(ks.alloc_bytes, g_alloc_bytes);
+    }
+    return ks;
   };
 
   // Realistic 10,000-pt body-frame LiDAR scan + full 168x168x14 OccupancyMap
@@ -694,23 +797,22 @@ BenchMetrics run_microbenchmarks() {
   nav::OccupancyMap occ;
   Mat3 I = kernels::mat3_eye();
   Vec3 p0 = {0.0, 0.0, 2.2};
-  bm.occ_update_us =
-      bench(2, 11, [&] { occ.update_body({0.0, 0.0, 2.283}, I, p0, scan10k.data(), 10000, 3, 26.0, 4); });
+  bm.occ_update = bench(2, 11, [&] { occ.update_body({0.0, 0.0, 2.283}, I, p0, scan10k.data(), 10000, 3, 26.0, 4); });
 
-  bm.occ_inflate_us = bench(2, 11, [&] {
+  bm.occ_inflate = bench(2, 11, [&] {
     occ.inflate_dirty = true;
     (void)occ.inflated_obstacles();
   });
 
   std::vector<double> c2d(static_cast<size_t>(occ.nx) * occ.ny);
-  bm.map_clear2d_us = bench(
+  bm.map_clear2d = bench(
       2, 11, [&] { kernels::map_clear2d(occ.grid.data(), occ.nx, occ.ny, occ.nz, 3, 7, occ.resolution, c2d.data()); });
 
   std::vector<uint8_t> slice;
-  bm.occ_slice2d_us = bench(2, 11, [&] { occ.slice_2d(1.1, 3.2, slice); });
+  bm.occ_slice2d = bench(2, 11, [&] { occ.slice_2d(1.1, 3.2, slice); });
 
   nav::Bounds3D eb{-15.0, 15.0, -15.0, 15.0, 1.5, 3.0};
-  bm.occ_frontiers_us = bench(2, 11, [&] {
+  bm.occ_frontiers = bench(2, 11, [&] {
     auto f = occ.frontiers(eb, p0);
     (void)f.size();
   });
@@ -729,7 +831,7 @@ BenchMetrics run_microbenchmarks() {
   (void)occ_plan.inflated_obstacles();
 
   std::vector<Vec3> planned_path;
-  bm.astar_shortcut_us = bench(2, 11, [&] {
+  bm.astar_shortcut = bench(2, 11, [&] {
     planned_path = nav::plan_path(occ_plan, {-10.0, 0.0, 2.2}, {10.0, 0.0, 2.2}, {2.0, 2.45}, false, 1.35, 7500);
   });
 
@@ -737,7 +839,7 @@ BenchMetrics run_microbenchmarks() {
   (void)view.clear2d();
   traj::Limits lim;
   traj::State st0{{-10.0, 0.0, 2.2}, {0, 0, 0}, {0, 0, 0}, 0.0, 0.0};
-  bm.traj_build_us = bench(2, 11, [&] {
+  bm.traj_build = bench(2, 11, [&] {
     auto tr = traj::build(planned_path, st0, &view, lim, 10.0, false);
     (void)tr;
   });
@@ -752,9 +854,13 @@ BenchMetrics run_microbenchmarks() {
     scan_b[i * 3 + 2] = room[i * 3 + 2] - 1.5;
   }
   nav::LidarInertialOdometry lio({0.0, 0.0, 1.5});
-  lio.on_lidar(1.0, scan_b.data(), n_room, I);
-  double t_s = 1.1;
-  bm.lio_icp_us = bench(2, 11, [&] {
+  double t_s = 1.0;
+  // Advance past the initial 20-scan bootstrap keyframe window so we measure steady-state 10 Hz ICP.
+  for (int k = 0; k < 21; ++k) {
+    lio.on_lidar(t_s, scan_b.data(), n_room, I);
+    t_s += 0.1;
+  }
+  bm.lio_icp = bench(2, 11, [&] {
     lio.on_lidar(t_s, scan_b.data(), n_room, I);
     t_s += 0.1;
   });
@@ -764,7 +870,81 @@ BenchMetrics run_microbenchmarks() {
 
 // ============================================================================
 // 4. Flight Gate Runner (Parallel Local or Single-World CI Matrix)
+//    Monitors ironlark-autonomy live via /proc (PSS, CPU time, threads, FDs).
 // ============================================================================
+
+struct AutonomyProcStats {
+  int64_t peak_pss_kb = 0;
+  double cpu_s = 0.0;
+  int64_t max_threads = 0;
+  int64_t max_fds = 0;
+};
+
+void sample_descendant_autonomy(pid_t root_pid, AutonomyProcStats &acc) {
+  DIR *d = opendir("/proc");
+  if (!d) return;
+  std::map<pid_t, pid_t> ppid_of;
+  std::vector<pid_t> candidates;
+  while (auto *ent = readdir(d)) {
+    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+    pid_t p = static_cast<pid_t>(std::atoi(ent->d_name));
+    std::string st = read_file(std::string("/proc/") + ent->d_name + "/stat");
+    auto rparen = st.rfind(')');
+    if (rparen == std::string::npos || rparen + 2 >= st.size()) continue;
+    char state = 0;
+    int ppid = 0;
+    if (std::sscanf(st.c_str() + rparen + 2, "%c %d", &state, &ppid) == 2) {
+      ppid_of[p] = static_cast<pid_t>(ppid);
+      std::string comm = read_file(std::string("/proc/") + ent->d_name + "/comm");
+      // TASK_COMM_LEN=16 truncates "ironlark-autonomy" to "ironlark-autono".
+      if (comm.rfind("ironlark-autono", 0) == 0) candidates.push_back(p);
+    }
+  }
+  closedir(d);
+
+  static const double clk_tck = static_cast<double>(std::max<long>(1, ::sysconf(_SC_CLK_TCK)));
+  for (pid_t p : candidates) {
+    // Walk ppid chain to ensure this ironlark-autonomy belongs to THIS flight worker.
+    bool is_desc = false;
+    pid_t cur = p;
+    for (int hop = 0; hop < 16 && cur > 1; ++hop) {
+      if (cur == root_pid) {
+        is_desc = true;
+        break;
+      }
+      auto it = ppid_of.find(cur);
+      if (it == ppid_of.end() || it->second == cur) break;
+      cur = it->second;
+    }
+    if (!is_desc) continue;
+
+    std::string pdir = "/proc/" + std::to_string(p);
+    std::string smaps = read_file(pdir + "/smaps_rollup");
+    if (auto pos = smaps.find("Pss:"); pos != std::string::npos) {
+      acc.peak_pss_kb = std::max<int64_t>(acc.peak_pss_kb, std::strtoll(smaps.c_str() + pos + 4, nullptr, 10));
+    }
+    std::string status = read_file(pdir + "/status");
+    if (auto pos = status.find("Threads:"); pos != std::string::npos) {
+      acc.max_threads = std::max<int64_t>(acc.max_threads, std::strtoll(status.c_str() + pos + 8, nullptr, 10));
+    }
+    if (DIR *fd_d = opendir((pdir + "/fd").c_str())) {
+      int64_t fds = 0;
+      while (auto *e = readdir(fd_d)) {
+        if (e->d_name[0] != '.') ++fds;
+      }
+      closedir(fd_d);
+      acc.max_fds = std::max(acc.max_fds, fds);
+    }
+    std::string stat = read_file(pdir + "/stat");
+    if (auto rparen = stat.rfind(')'); rparen != std::string::npos && rparen + 2 < stat.size()) {
+      unsigned long long utime = 0, stime = 0;
+      if (std::sscanf(stat.c_str() + rparen + 2, "%*c %*d %*d %*d %*d %*d %*u %*lu %*lu %*lu %*lu %llu %llu", &utime,
+                      &stime) == 2) {
+        acc.cpu_s = std::max(acc.cpu_s, static_cast<double>(utime + stime) / clk_tck);
+      }
+    }
+  }
+}
 
 struct FlightCase {
   std::string key;
@@ -779,16 +959,56 @@ struct FlightOutcome {
   std::string error;
   json::Value result;
   json::Value report;
+  AutonomyProcStats proc;
 };
 
 FlightOutcome run_one_flight(const fs::path &root, const FlightCase &fc, int instance) {
   FlightOutcome out;
   out.key = fc.key;
   fs::path log_path = fs::temp_directory_path() / ("il-gate-" + fc.key + "-" + std::to_string(getpid()) + ".log");
-  std::string cmd = "IRONLARK_NO_PACING=1 IRONLARK_NO_WINDOW=1 " + (root / "ironlark").string() + " check --world " +
-                    fc.world + " --seed " + std::to_string(fc.seed) + " --instance " + std::to_string(instance) +
-                    " > " + log_path.string() + " 2>&1";
-  int rc = std::system(cmd.c_str());
+  std::string il_bin = (root / "ironlark").string();
+  std::string seed_str = std::to_string(fc.seed);
+  std::string inst_str = std::to_string(instance);
+
+  pid_t child = ::fork();
+  if (child == 0) {
+    int fd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+      ::dup2(fd, STDOUT_FILENO);
+      ::dup2(fd, STDERR_FILENO);
+      ::close(fd);
+    }
+    ::setenv("IRONLARK_NO_PACING", "1", 1);
+    ::setenv("IRONLARK_NO_WINDOW", "1", 1);
+    char *const argv_list[] = {
+        const_cast<char *>(il_bin.c_str()),
+        const_cast<char *>("check"),
+        const_cast<char *>("--world"),
+        const_cast<char *>(fc.world.c_str()),
+        const_cast<char *>("--seed"),
+        const_cast<char *>(seed_str.c_str()),
+        const_cast<char *>("--instance"),
+        const_cast<char *>(inst_str.c_str()),
+        nullptr,
+    };
+    ::execv(il_bin.c_str(), argv_list);
+    ::_exit(127);
+  }
+
+  int rc = -1;
+  if (child > 0) {
+    int st = 0;
+    for (;;) {
+      pid_t w = ::waitpid(child, &st, WNOHANG);
+      if (w == child) {
+        rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+        break;
+      }
+      if (w < 0) break;
+      sample_descendant_autonomy(child, out.proc);
+      ::usleep(50000);
+    }
+  }
   std::string log = read_file(log_path);
   auto pos = log.find("Run folder: ");
   if (pos != std::string::npos) {
@@ -826,12 +1046,49 @@ FlightOutcome run_one_flight(const fs::path &root, const FlightCase &fc, int ins
   return out;
 }
 
+void check_monotone_obj(const json::Value &base, const json::Value &head, const std::string &prefix, int &checked,
+                        std::vector<std::string> &violations) {
+  if (!base.is_obj() || !head.is_obj()) {
+    violations.push_back(prefix + ": expected JSON object");
+    return;
+  }
+  for (const auto &[k, bv] : base.as_obj()) {
+    std::string path = prefix.empty() ? k : (prefix + "." + k);
+    if (!head.has(k)) {
+      violations.push_back(path + ": deleted existing budget key");
+      continue;
+    }
+    const json::Value &hv = head.at(k);
+    if (bv.is_obj()) {
+      check_monotone_obj(bv, hv, path, checked, violations);
+    } else if (bv.is_num() && hv.is_num()) {
+      ++checked;
+      bool is_floor = (k.size() >= 4 && k.compare(k.size() - 4, 4, "_min") == 0);
+      if (is_floor) {
+        if (hv.as_num() < bv.as_num() - 1e-9) {
+          char buf[256];
+          std::snprintf(buf, sizeof(buf), "%s: floor lowered (%.4f -> %.4f)", path.c_str(), bv.as_num(), hv.as_num());
+          violations.emplace_back(buf);
+        }
+      } else {
+        if (hv.as_num() > bv.as_num() + 1e-9) {
+          char buf[256];
+          std::snprintf(buf, sizeof(buf), "%s: ceiling loosened (%.4f -> %.4f)", path.c_str(), bv.as_num(),
+                        hv.as_num());
+          violations.emplace_back(buf);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   auto t0_all = std::chrono::steady_clock::now();
   fs::path root;
   fs::path budget_path;
+  fs::path monotone_base;
   bool run_flight = false;
   bool run_recording_smoke = false;
   bool ratchet = false;
@@ -859,6 +1116,8 @@ int main(int argc, char **argv) {
       dump_measured = true;
     else if (a == "--ci")
       ci_mode = true;
+    else if (a == "--check-monotone" && i + 1 < argc)
+      monotone_base = argv[++i];
     else if (a == "--world" && i + 1 < argc) {
       single_world = argv[++i];
       run_flight = true;
@@ -873,7 +1132,7 @@ int main(int argc, char **argv) {
     else {
       std::fprintf(stderr,
                    "Usage: %s [--fast|--flight|--record-smoke|--all] [--world W --seed S] [--jobs N] [--ratchet] "
-                   "[--dump] [--ci]\n",
+                   "[--dump] [--ci] [--check-monotone BASE_JSON]\n",
                    argv[0]);
       return 2;
     }
@@ -903,6 +1162,26 @@ int main(int argc, char **argv) {
   } else if (!dump_measured) {
     std::fprintf(stderr, "FAIL: missing %s (run with --dump first)\n", budget_path.c_str());
     return 1;
+  }
+
+  if (!monotone_base.empty()) {
+    try {
+      json::Value base_j = json::parse(read_file(monotone_base));
+      int checked = 0;
+      std::vector<std::string> violations;
+      check_monotone_obj(base_j, budgets, "", checked, violations);
+      if (violations.empty()) {
+        std::printf("monotone-ratchet: PASS (%d budget keys verified monotone vs base)\n", checked);
+        return 0;
+      }
+      for (const auto &v : violations)
+        std::fprintf(stderr, "  [FAIL] monotone-ratchet: %s\n", v.c_str());
+      std::fprintf(stderr, "monotone-ratchet: FAIL (%zu violation(s) across %d keys)\n", violations.size(), checked);
+      return 1;
+    } catch (const std::exception &ex) {
+      std::fprintf(stderr, "FAIL: monotone check failed: %s\n", ex.what());
+      return 1;
+    }
   }
 
   TestCtx tc;
@@ -1053,26 +1332,38 @@ int main(int argc, char **argv) {
   run_unit_tests_and_fuzzers(tc, root);
 
   // ==========================================================================
-  // 4. Microbenchmark Latency Gate
+  // 4. Microbenchmark Latency & Hot-Path Allocation Gate
   // ==========================================================================
-  std::printf("=== 4. Microbenchmark Latency Gate (median us) ===\n");
+  std::printf("=== 4. Microbenchmark Latency (median us) & Heap Alloc Gate ===\n");
   BenchMetrics bm = run_microbenchmarks();
   const double bench_mul = ci_mode ? 2.5 : 1.0;
-  auto check_bm = [&](const std::string &k, double val) {
-    if (has_budgets && budgets.has("bench") && budgets.at("bench").has(k)) {
-      tc.check_max_dbl("bench " + k, val, budgets.at("bench").at(k).as_num() * bench_mul);
+  auto check_bm = [&](const std::string &name, const KernelSample &ks) {
+    std::string tk = name + "_us";
+    if (has_budgets && budgets.has("bench") && budgets.at("bench").has(tk)) {
+      tc.check_max_dbl("bench " + tk, ks.us, budgets.at("bench").at(tk).as_num() * bench_mul);
     } else {
-      std::printf("  [info] %-46s %.1f us\n", ("bench " + k).c_str(), val);
+      std::printf("  [info] %-46s %.1f us\n", ("bench " + tk).c_str(), ks.us);
+    }
+    std::string ck = name + "_count";
+    std::string bk = name + "_bytes";
+    if (has_budgets && budgets.has("allocs") && budgets.at("allocs").has(ck)) {
+      tc.check_max_i64("alloc " + ck, ks.alloc_count, budgets.at("allocs").at(ck).as_i64());
+      if (budgets.at("allocs").has(bk)) {
+        tc.check_max_i64("alloc " + bk, ks.alloc_bytes, budgets.at("allocs").at(bk).as_i64());
+      }
+    } else {
+      std::printf("  [info] %-46s count=%lld bytes=%lld\n", ("alloc " + name).c_str(),
+                  static_cast<long long>(ks.alloc_count), static_cast<long long>(ks.alloc_bytes));
     }
   };
-  check_bm("occ_update_us", bm.occ_update_us);
-  check_bm("occ_inflate_us", bm.occ_inflate_us);
-  check_bm("map_clear2d_us", bm.map_clear2d_us);
-  check_bm("occ_slice2d_us", bm.occ_slice2d_us);
-  check_bm("occ_frontiers_us", bm.occ_frontiers_us);
-  check_bm("astar_shortcut_us", bm.astar_shortcut_us);
-  check_bm("lio_icp_us", bm.lio_icp_us);
-  check_bm("traj_build_us", bm.traj_build_us);
+  check_bm("occ_update", bm.occ_update);
+  check_bm("occ_inflate", bm.occ_inflate);
+  check_bm("map_clear2d", bm.map_clear2d);
+  check_bm("occ_slice2d", bm.occ_slice2d);
+  check_bm("occ_frontiers", bm.occ_frontiers);
+  check_bm("astar_shortcut", bm.astar_shortcut);
+  check_bm("lio_icp", bm.lio_icp);
+  check_bm("traj_build", bm.traj_build);
 
   // ==========================================================================
   // 5. Optional Recording + Bit-Exact Replay Smoke (--record-smoke / --all)
@@ -1187,14 +1478,36 @@ int main(int argc, char **argv) {
                          fb.at("frontiers_visited_min").as_num());
         tc.check_min_dbl(fc.key + " interior_free_volume_m3", meas.at("interior_free_volume_m3").as_num(),
                          fb.at("interior_free_volume_m3_min").as_num());
+        // Live bare-metal resource ceilings for ironlark-autonomy (RAM, CPU, threads, FDs)
+        if (fo.proc.peak_pss_kb > 0) {
+          if (fb.has("autonomy_peak_pss_kb_max")) {
+            tc.check_max_i64(fc.key + " autonomy_peak_pss_kb", fo.proc.peak_pss_kb,
+                             fb.at("autonomy_peak_pss_kb_max").as_i64() + (ci_mode ? 8192 : 0));
+          }
+          if (fb.has("autonomy_cpu_s_max")) {
+            tc.check_max_dbl(fc.key + " autonomy_cpu_s", fo.proc.cpu_s,
+                             fb.at("autonomy_cpu_s_max").as_num() * (ci_mode ? 2.5 : 1.0));
+          }
+          if (fb.has("autonomy_max_threads_max")) {
+            tc.check_max_i64(fc.key + " autonomy_max_threads", fo.proc.max_threads,
+                             fb.at("autonomy_max_threads_max").as_i64());
+          }
+          if (fb.has("autonomy_max_fds_max")) {
+            tc.check_max_i64(fc.key + " autonomy_max_fds", fo.proc.max_fds,
+                             fb.at("autonomy_max_fds_max").as_i64() + (ci_mode ? 4 : 0));
+          }
+        } else if (fb.has("autonomy_peak_pss_kb_max")) {
+          tc.check(fc.key + " autonomy_proc_sampled", false, "failed to observe ironlark-autonomy in /proc");
+        }
       } else {
         std::printf(
             "  [info] %s: air=%.1fs spd=%.2f clr=%.2fm lio=%.3fm ekf2=%.3fm roll95=%.1f pitch95=%.1f plan95=%.4fs "
-            "vol=%.0f\n",
+            "vol=%.0f pss=%lldKB cpu=%.2fs thr=%lld fd=%lld\n",
             fc.key.c_str(), mot.at("airborne_s").as_num(), mot.at("speed_moving_mean").as_num(),
             mot.at("min_clearance_m").as_num(), meas.at("lio_rmse_m").as_num(), mot.at("src2_ekf_pos_err_p95").as_num(),
             mot.at("roll_rate_p95_dps").as_num(), mot.at("pitch_rate_p95_dps").as_num(), tim.at("plan_s_p95").as_num(),
-            meas.at("interior_free_volume_m3").as_num());
+            meas.at("interior_free_volume_m3").as_num(), static_cast<long long>(fo.proc.peak_pss_kb), fo.proc.cpu_s,
+            static_cast<long long>(fo.proc.max_threads), static_cast<long long>(fo.proc.max_fds));
       }
     }
   }
@@ -1223,15 +1536,30 @@ int main(int argc, char **argv) {
     root_j["elf"] = json::Value(std::move(elf_j));
 
     json::Object bj;
-    bj["occ_update_us"] = json::Value(r1(bm.occ_update_us * 1.45));
-    bj["occ_inflate_us"] = json::Value(r1(bm.occ_inflate_us * 1.45));
-    bj["map_clear2d_us"] = json::Value(r1(bm.map_clear2d_us * 1.45));
-    bj["occ_slice2d_us"] = json::Value(r1(bm.occ_slice2d_us * 1.45));
-    bj["occ_frontiers_us"] = json::Value(r1(bm.occ_frontiers_us * 1.45));
-    bj["astar_shortcut_us"] = json::Value(r1(bm.astar_shortcut_us * 1.45));
-    bj["lio_icp_us"] = json::Value(r1(bm.lio_icp_us * 1.45));
-    bj["traj_build_us"] = json::Value(r1(bm.traj_build_us * 1.45));
+    bj["occ_update_us"] = json::Value(r1(bm.occ_update.us * 1.45));
+    bj["occ_inflate_us"] = json::Value(r1(bm.occ_inflate.us * 1.45));
+    bj["map_clear2d_us"] = json::Value(r1(bm.map_clear2d.us * 1.45));
+    bj["occ_slice2d_us"] = json::Value(r1(bm.occ_slice2d.us * 1.45));
+    bj["occ_frontiers_us"] = json::Value(r1(bm.occ_frontiers.us * 1.45));
+    bj["astar_shortcut_us"] = json::Value(r1(bm.astar_shortcut.us * 1.45));
+    bj["lio_icp_us"] = json::Value(r1(bm.lio_icp.us * 1.45));
+    bj["traj_build_us"] = json::Value(r1(bm.traj_build.us * 1.45));
     root_j["bench"] = json::Value(std::move(bj));
+
+    json::Object aj;
+    auto add_alloc = [&](const std::string &name, const KernelSample &ks) {
+      aj[name + "_count"] = json::Value(ks.alloc_count);
+      aj[name + "_bytes"] = json::Value(ks.alloc_bytes);
+    };
+    add_alloc("occ_update", bm.occ_update);
+    add_alloc("occ_inflate", bm.occ_inflate);
+    add_alloc("map_clear2d", bm.map_clear2d);
+    add_alloc("occ_slice2d", bm.occ_slice2d);
+    add_alloc("occ_frontiers", bm.occ_frontiers);
+    add_alloc("astar_shortcut", bm.astar_shortcut);
+    add_alloc("lio_icp", bm.lio_icp);
+    add_alloc("traj_build", bm.traj_build);
+    root_j["allocs"] = json::Value(std::move(aj));
 
     if (!flight_outcomes.empty()) {
       json::Object fj;
@@ -1262,6 +1590,12 @@ int main(int argc, char **argv) {
         o["setpoint_gap_p99_s_max"] = json::Value(r3(std::max(0.040, tim.at("setpoint_gap_p99_s").as_num() * 1.25)));
         o["frontiers_visited_min"] = json::Value(std::max<int64_t>(1, meas.at("frontiers_visited").as_i64() - 1));
         o["interior_free_volume_m3_min"] = json::Value(r1(meas.at("interior_free_volume_m3").as_num() * 0.85));
+        if (fo.proc.peak_pss_kb > 0) {
+          o["autonomy_peak_pss_kb_max"] = json::Value(static_cast<int64_t>(std::llround(fo.proc.peak_pss_kb * 1.18)));
+          o["autonomy_cpu_s_max"] = json::Value(r2(std::max(1.0, fo.proc.cpu_s * 1.35 + 0.5)));
+          o["autonomy_max_threads_max"] = json::Value(fo.proc.max_threads);
+          o["autonomy_max_fds_max"] = json::Value(fo.proc.max_fds + 4);
+        }
         fj[k] = json::Value(std::move(o));
       }
       root_j["flights"] = json::Value(std::move(fj));
@@ -1321,14 +1655,29 @@ int main(int argc, char **argv) {
     }
     if (budgets.has("bench")) {
       auto &bj = budgets.as_obj_mut()["bench"].as_obj_mut();
-      tighten_max_dbl(bj, "occ_update_us", r1(bm.occ_update_us * 1.45));
-      tighten_max_dbl(bj, "occ_inflate_us", r1(bm.occ_inflate_us * 1.45));
-      tighten_max_dbl(bj, "map_clear2d_us", r1(bm.map_clear2d_us * 1.45));
-      tighten_max_dbl(bj, "occ_slice2d_us", r1(bm.occ_slice2d_us * 1.45));
-      tighten_max_dbl(bj, "occ_frontiers_us", r1(bm.occ_frontiers_us * 1.45));
-      tighten_max_dbl(bj, "astar_shortcut_us", r1(bm.astar_shortcut_us * 1.45));
-      tighten_max_dbl(bj, "lio_icp_us", r1(bm.lio_icp_us * 1.45));
-      tighten_max_dbl(bj, "traj_build_us", r1(bm.traj_build_us * 1.45));
+      tighten_max_dbl(bj, "occ_update_us", r1(bm.occ_update.us * 1.45));
+      tighten_max_dbl(bj, "occ_inflate_us", r1(bm.occ_inflate.us * 1.45));
+      tighten_max_dbl(bj, "map_clear2d_us", r1(bm.map_clear2d.us * 1.45));
+      tighten_max_dbl(bj, "occ_slice2d_us", r1(bm.occ_slice2d.us * 1.45));
+      tighten_max_dbl(bj, "occ_frontiers_us", r1(bm.occ_frontiers.us * 1.45));
+      tighten_max_dbl(bj, "astar_shortcut_us", r1(bm.astar_shortcut.us * 1.45));
+      tighten_max_dbl(bj, "lio_icp_us", r1(bm.lio_icp.us * 1.45));
+      tighten_max_dbl(bj, "traj_build_us", r1(bm.traj_build.us * 1.45));
+    }
+    if (budgets.has("allocs")) {
+      auto &aj = budgets.as_obj_mut()["allocs"].as_obj_mut();
+      auto tighten_alloc = [&](const std::string &name, const KernelSample &ks) {
+        tighten_max_i64(aj, name + "_count", ks.alloc_count);
+        tighten_max_i64(aj, name + "_bytes", ks.alloc_bytes);
+      };
+      tighten_alloc("occ_update", bm.occ_update);
+      tighten_alloc("occ_inflate", bm.occ_inflate);
+      tighten_alloc("map_clear2d", bm.map_clear2d);
+      tighten_alloc("occ_slice2d", bm.occ_slice2d);
+      tighten_alloc("occ_frontiers", bm.occ_frontiers);
+      tighten_alloc("astar_shortcut", bm.astar_shortcut);
+      tighten_alloc("lio_icp", bm.lio_icp);
+      tighten_alloc("traj_build", bm.traj_build);
     }
     if (budgets.has("flights") && !flight_outcomes.empty()) {
       auto &fj = budgets.as_obj_mut()["flights"].as_obj_mut();
@@ -1359,6 +1708,13 @@ int main(int argc, char **argv) {
         tighten_max_dbl(o, "setpoint_gap_p99_s_max", r3(std::max(0.040, tim.at("setpoint_gap_p99_s").as_num() * 1.25)));
         tighten_min_i64(o, "frontiers_visited_min", std::max<int64_t>(1, meas.at("frontiers_visited").as_i64() - 1));
         tighten_min_dbl(o, "interior_free_volume_m3_min", r1(meas.at("interior_free_volume_m3").as_num() * 0.85));
+        if (fo.proc.peak_pss_kb > 0) {
+          tighten_max_i64(o, "autonomy_peak_pss_kb_max",
+                          static_cast<int64_t>(std::llround(fo.proc.peak_pss_kb * 1.18)));
+          tighten_max_dbl(o, "autonomy_cpu_s_max", r2(std::max(1.0, fo.proc.cpu_s * 1.35 + 0.5)));
+          tighten_max_i64(o, "autonomy_max_threads_max", fo.proc.max_threads);
+          tighten_max_i64(o, "autonomy_max_fds_max", fo.proc.max_fds + 4);
+        }
       }
     }
     if (tightened > 0) {
