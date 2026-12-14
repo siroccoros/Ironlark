@@ -144,7 +144,8 @@ public:
     if (accept_thread_.joinable()) accept_thread_.join();
     {
       std::lock_guard<std::mutex> lk(clients_mu_);
-      for (int cfd : active_fds_) ::shutdown(cfd, SHUT_RDWR);
+      for (int cfd : active_fds_)
+        ::shutdown(cfd, SHUT_RDWR);
     }
     std::unique_lock<std::mutex> lk(clients_mu_);
     clients_cv_.wait(lk, [&] { return active_clients_ == 0; });
@@ -214,8 +215,8 @@ private:
       while (!stop_.load(std::memory_order_acquire)) {
         struct pollfd pfd{fd, POLLIN, 0};
         int pr = ::poll(&pfd, 1, 50);
-        if (pr == 0) continue;
-        if (pr < 0) return (errno == EINTR) ? 0 : -1;
+        if (pr == 0 || (pr < 0 && errno == EINTR)) continue;
+        if (pr < 0) return -1;
         return ::recv(fd, dst, cap, 0);
       }
       return 0;
@@ -268,7 +269,8 @@ private:
         while (!v.empty() && (v.front() == ' ' || v.front() == '\t'))
           v.remove_prefix(1);
         if (k == "content-length") {
-          while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.remove_suffix(1);
+          while (!v.empty() && (v.back() == ' ' || v.back() == '\t'))
+            v.remove_suffix(1);
           if (v.empty()) return;
           size_t parsed = 0;
           for (char ch : v) {
@@ -338,7 +340,8 @@ private:
           }
           if (cbs_.camera_frame(after, 150, cam_frame) && cam_frame.seq != after && cam_frame.width > 0 &&
               cam_frame.height > 0 &&
-              cam_frame.bgra.size() >= static_cast<size_t>(cam_frame.width) * static_cast<size_t>(cam_frame.height) * 4) {
+              cam_frame.bgra.size() >=
+                  static_cast<size_t>(cam_frame.width) * static_cast<size_t>(cam_frame.height) * 4) {
             const uint8_t *raw_ptr = cam_frame.bgra.data();
             size_t raw_len = cam_frame.bgra.size();
             int w = cam_frame.width, h = cam_frame.height;

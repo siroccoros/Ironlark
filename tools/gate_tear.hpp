@@ -1,7 +1,7 @@
 #pragma once
 // Ironlark tear-style Stateful Explorer, Fixed-Point Shortlex Shrinker, Portable Replay Pins (ilpin1_*),
 // Planted-Bug Proof (--verify-checks), Comment-Aware Static Hygiene, Delta Symbol Blame, Size Ledger,
-// and Exact Wilcoxon + MAD Interleaved A/A + A/B Statistical Engine (adopted from ANGRYHERMIT ah-gate).
+// and Exact Wilcoxon + MAD Interleaved A/A + A/B Statistical Engine.
 // Zero external dependencies; C++20 header-only; 0 bytes added to shipped production binaries.
 
 #include <arpa/inet.h>
@@ -47,11 +47,13 @@ inline std::string strip_comments_and_strings(std::string_view src, bool hash_co
   while (i < n) {
     char c = src[i];
     if (hash_comments && c == '#') {
-      while (i < n && src[i] != '\n') ++i;
+      while (i < n && src[i] != '\n')
+        ++i;
       continue;
     }
     if (!hash_comments && c == '/' && i + 1 < n && src[i + 1] == '/') {
-      while (i < n && src[i] != '\n') ++i;
+      while (i < n && src[i] != '\n')
+        ++i;
       continue;
     }
     if (!hash_comments && c == '/' && i + 1 < n && src[i + 1] == '*') {
@@ -94,7 +96,8 @@ inline std::map<std::string, int64_t> parse_size_ledger(const fs::path &ledger_p
   char line[1024];
   while (std::fgets(line, sizeof(line), fp)) {
     std::string_view sv(line);
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t'))
+      sv.remove_prefix(1);
     if (sv.empty() || sv.front() == '#' || sv.front() == '\n' || sv.front() == '\r') continue;
     size_t t1 = sv.find('\t');
     if (t1 == std::string_view::npos) continue;
@@ -137,15 +140,17 @@ inline std::map<std::string, int64_t> collect_unstripped_symbols(const fs::path 
   fs::path out_bin = cache / (rel == "tools/ilbag" ? "blame-ilbag" : "blame-autonomy");
   std::string cmd;
   if (rel == "tools/ilbag") {
-    cmd = "clang++ -std=c++20 -O3 -DNDEBUG -march=native -ffunction-sections -fdata-sections "
-          "-Wl,--gc-sections -pthread \"" +
-          (root / "tools/ilbag.cpp").string() + "\" -o \"" + out_bin.string() + "\" -lzstd -lrt -pthread 2>/dev/null";
+    cmd =
+        "clang++ -std=c++20 -O3 -DNDEBUG -march=native -ffunction-sections -fdata-sections "
+        "-Wl,--gc-sections -pthread \"" +
+        (root / "tools/ilbag.cpp").string() + "\" -o \"" + out_bin.string() + "\" -lzstd -lrt -pthread 2>/dev/null";
   } else {
-    cmd = "clang++ -std=c++20 -O3 -DNDEBUG -march=native -ffunction-sections -fdata-sections "
-          "-Wl,--gc-sections -pthread -I\"" +
-          (root / "autonomy").string() + "\" -I\"" + (root / "sensing").string() + "\" -I\"" +
-          (root / "controllers").string() + "\" \"" + (root / "autonomy/autonomy_main.cpp").string() + "\" -o \"" +
-          out_bin.string() + "\" -lm -lrt -pthread 2>/dev/null";
+    cmd =
+        "clang++ -std=c++20 -O3 -DNDEBUG -march=native -ffunction-sections -fdata-sections "
+        "-Wl,--gc-sections -pthread -I\"" +
+        (root / "autonomy").string() + "\" -I\"" + (root / "sensing").string() + "\" -I\"" +
+        (root / "controllers").string() + "\" \"" + (root / "autonomy/autonomy_main.cpp").string() + "\" -o \"" +
+        out_bin.string() + "\" -lm -lrt -pthread 2>/dev/null";
   }
   if (std::system(cmd.c_str()) != 0) return syms;
   std::string nm_cmd = "nm --size-sort --reverse-sort --print-size --demangle \"" + out_bin.string() + "\" 2>/dev/null";
@@ -157,7 +162,8 @@ inline std::map<std::string, int64_t> collect_unstripped_symbols(const fs::path 
       int off = 0;
       if (std::sscanf(line, "%llx %llx %c %n", &addr, &sz, &type, &off) == 3 && off > 0) {
         std::string name(line + off);
-        while (!name.empty() && (name.back() == '\n' || name.back() == '\r')) name.pop_back();
+        while (!name.empty() && (name.back() == '\n' || name.back() == '\r'))
+          name.pop_back();
         if (!name.empty()) {
           auto it = syms.find(name);
           if (it == syms.end() || static_cast<int64_t>(sz) > it->second) syms[name] = static_cast<int64_t>(sz);
@@ -179,7 +185,8 @@ inline void save_sym_snapshots(const fs::path &root) {
     if (syms.empty()) continue;
     fs::path sp = cache / (rel == "tools/ilbag" ? "syms-ilbag.tsv" : "syms-autonomy.tsv");
     if (FILE *fp = std::fopen(sp.c_str(), "wb")) {
-      for (const auto &[k, v] : syms) std::fprintf(fp, "%lld\t%s\n", static_cast<long long>(v), k.c_str());
+      for (const auto &[k, v] : syms)
+        std::fprintf(fp, "%lld\t%s\n", static_cast<long long>(v), k.c_str());
       std::fclose(fp);
     }
   }
@@ -211,7 +218,8 @@ inline void print_symbol_blame(const fs::path &root, const std::string &rel) {
     }
   }
   std::vector<std::pair<int64_t, std::string>> top;
-  for (const auto &[k, v] : cur) top.emplace_back(v, k);
+  for (const auto &[k, v] : cur)
+    top.emplace_back(v, k);
   std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
   std::printf("    top largest symbols in %s:\n", rel.c_str());
   for (size_t i = 0; i < std::min<size_t>(10, top.size()); ++i) {
@@ -245,7 +253,8 @@ inline double mad_vec(const std::vector<double> &v) {
   double med = median_vec(v);
   std::vector<double> dev;
   dev.reserve(v.size());
-  for (double x : v) dev.push_back(std::abs(x - med));
+  for (double x : v)
+    dev.push_back(std::abs(x - med));
   return median_vec(dev);
 }
 
@@ -259,15 +268,18 @@ inline double wilcoxon_p_greater(const std::vector<double> &a, const std::vector
   };
   std::vector<Item> all;
   all.reserve(n1 + n2);
-  for (double x : a) all.push_back({x, 0});
-  for (double x : b) all.push_back({x, 1});
+  for (double x : a)
+    all.push_back({x, 0});
+  for (double x : b)
+    all.push_back({x, 1});
   std::sort(all.begin(), all.end(), [](const Item &x, const Item &y) { return x.v < y.v; });
   double rank_b = 0.0;
   double tie_sum = 0.0;
   size_t i = 0;
   while (i < all.size()) {
     size_t j = i + 1;
-    while (j < all.size() && std::abs(all[j].v - all[i].v) <= 1e-12) ++j;
+    while (j < all.size() && std::abs(all[j].v - all[i].v) <= 1e-12)
+      ++j;
     double avg_rank = 0.5 * static_cast<double>(i + 1 + j);
     size_t t = j - i;
     if (t > 1) tie_sum += static_cast<double>(t * t * t - t);
@@ -703,7 +715,8 @@ inline std::vector<TearTest> make_ironlark_tear_tests() {
       for (auto [ox, oy] : std::vector<std::pair<double, double>>{{-2.5, 1.0}, {2.5, -1.5}}) {
         int ix, iy, iz;
         ctx->occ.world_to_idx({ox, oy, 2.2}, ix, iy, iz);
-        for (int z = 0; z < ctx->occ.nz; ++z) ctx->occ.grid[ctx->occ.flat_idx(ix, iy, z)] = 3.0f;
+        for (int z = 0; z < ctx->occ.nz; ++z)
+          ctx->occ.grid[ctx->occ.flat_idx(ix, iy, z)] = 3.0f;
       }
       ctx->occ.inflate_dirty = true;
       (void)ctx->occ.inflated_obstacles();
@@ -778,10 +791,8 @@ inline std::vector<TearTest> make_ironlark_tear_tests() {
           if (dp > 1e-5 || dv > dv_lim) {
             auto arc = ctx->active->arc_at(t_r);
             char mb[192];
-            std::snprintf(mb, sizeof(mb),
-                          "dp=%.6f dv=%.6f |v|=%.6f s_r=%.5f act_end=%.5f brk_sz=%zu rem_t=%.5f",
-                          dp, dv, v_mag, arc[0], ctx->active->s.back(), brk->s.size(),
-                          ctx->active->t_motion_end() - t_r);
+            std::snprintf(mb, sizeof(mb), "dp=%.6f dv=%.6f |v|=%.6f s_r=%.5f act_end=%.5f brk_sz=%zu rem_t=%.5f", dp,
+                          dv, v_mag, arc[0], ctx->active->s.back(), brk->s.size(), ctx->active->t_motion_end() - t_r);
             return {false, "", "traj-replan:brake-discontinuity", mb};
           }
           int col = traj::first_collision(view, brk->P, false);
@@ -801,7 +812,8 @@ inline std::vector<TearTest> make_ironlark_tear_tests() {
             int ix, iy, iz;
             ctx->occ.world_to_idx({ox, oy, 2.2}, ix, iy, iz);
             if (ctx->occ.in_bounds(ix, iy, iz)) {
-              for (int z = 0; z < ctx->occ.nz; ++z) ctx->occ.grid[ctx->occ.flat_idx(ix, iy, z)] = 3.0f;
+              for (int z = 0; z < ctx->occ.nz; ++z)
+                ctx->occ.grid[ctx->occ.flat_idx(ix, iy, z)] = 3.0f;
               if (ctx->bug != "drop-obstacle-inflate") ctx->occ.inflate_dirty = true;
               const auto &inf = ctx->occ.inflated_obstacles();
               if (inf[ctx->occ.flat_idx(ix, iy, iz)] == 0) {
@@ -884,8 +896,9 @@ inline std::vector<TearTest> make_ironlark_tear_tests() {
           auto hend = resp.find("\r\n\r\n");
           if (hend != std::string::npos) {
             auto clp = resp.find("Content-Length:");
-            size_t cl =
-                (clp != std::string::npos) ? static_cast<size_t>(std::strtoull(resp.c_str() + clp + 15, nullptr, 10)) : 0;
+            size_t cl = (clp != std::string::npos)
+                            ? static_cast<size_t>(std::strtoull(resp.c_str() + clp + 15, nullptr, 10))
+                            : 0;
             if (resp.size() >= hend + 4 + cl) break;
           }
         }
@@ -1004,15 +1017,17 @@ inline std::vector<TearTest> make_ironlark_tear_tests() {
         case 3: {
           const char *cmds[4] = {"hold", "rth", "explore", "land"};
           std::string body = std::string("{\"cmd\":\"") + cmds[arg & 3] + "\"}";
-          auto r = ctx->roundtrip("POST /api/command HTTP/1.1\r\nHost: x\r\nContent-Length: " +
-                                  std::to_string(body.size()) + "\r\n\r\n" + body);
+          auto r =
+              ctx->roundtrip("POST /api/command HTTP/1.1\r\nHost: x\r\nContent-Length: " + std::to_string(body.size()) +
+                             "\r\n\r\n" + body);
           if (r.find("200 OK") == std::string::npos) return {false, "", "gcs:cmd-ok-rejected", "valid cmd rejected"};
           break;
         }
         case 4: {
           std::string body = "{\"cmd\":\"self_destruct\"}";
-          auto r = ctx->roundtrip("POST /api/command HTTP/1.1\r\nHost: x\r\nContent-Length: " +
-                                  std::to_string(body.size()) + "\r\n\r\n" + body);
+          auto r =
+              ctx->roundtrip("POST /api/command HTTP/1.1\r\nHost: x\r\nContent-Length: " + std::to_string(body.size()) +
+                             "\r\n\r\n" + body);
           if (r.find("400 Bad Request") == std::string::npos) {
             return {false, "", "gcs:bogus-cmd-accepted", "bogus cmd did not return 400"};
           }
@@ -1104,10 +1119,8 @@ inline std::vector<TearTest> make_ironlark_tear_tests() {
     };
     t.choices = []() {
       return std::vector<TearChoice>{
-          {0, "occ:seed-obstacle", 4},
-          {1, "occ:verify-dilation-bitexact", 5},
-          {2, "occ:edt-and-frontiers", 3},
-          {3, "lio:step-shift-icp", 5},
+          {0, "occ:seed-obstacle", 4},     {1, "occ:verify-dilation-bitexact", 5},
+          {2, "occ:edt-and-frontiers", 3}, {3, "lio:step-shift-icp", 5},
           {4, "occ:slice-2d", 2},
       };
     };
@@ -1150,7 +1163,8 @@ inline std::vector<TearTest> make_ironlark_tear_tests() {
           if (!std::isfinite(clr) || clr < 0.0) return {false, "", "occ-lio:invalid-edt", "negative/NaN clearance"};
           auto fr = ctx->occ.frontiers({-6.0, 6.0, -6.0, 6.0, 1.0, 3.0}, {0.0, 0.0, 2.0});
           for (const auto &f : fr) {
-            if (!std::isfinite(f[0]) || !std::isfinite(f[1])) return {false, "", "occ-lio:nan-frontier", "NaN frontier"};
+            if (!std::isfinite(f[0]) || !std::isfinite(f[1]))
+              return {false, "", "occ-lio:nan-frontier", "NaN frontier"};
           }
           break;
         }
@@ -1282,7 +1296,8 @@ inline bool run_pinned_replays(const fs::path &pins_path, const std::vector<Tear
   if (!doc.is_obj() || !doc.has("pins") || !doc.at("pins").is_arr()) return true;
 
   std::map<std::string, const TearTest *> by_id;
-  for (const auto &tt : tests) by_id[tt.id] = &tt;
+  for (const auto &tt : tests)
+    by_id[tt.id] = &tt;
 
   bool all_ok = true;
   for (const auto &p : doc.at("pins").as_arr()) {

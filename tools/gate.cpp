@@ -1232,7 +1232,8 @@ int main(int argc, char **argv) {
                     rep.elapsed_ms);
         if (!rep.zero_hit.empty()) {
           std::printf("      WARN 0-hit choices:");
-          for (const auto &z : rep.zero_hit) std::printf(" %s", z.c_str());
+          for (const auto &z : rep.zero_hit)
+            std::printf(" %s", z.c_str());
           std::printf("\n");
         }
       } else {
@@ -1294,17 +1295,20 @@ int main(int argc, char **argv) {
     if (has_budgets && budgets.has("elf") && budgets.at("elf").has(rel)) {
       const auto &b = budgets.at("elf").at(rel);
       int64_t allow = ledger_allow.count(rel) ? ledger_allow[rel] : 0;
+      if (allow > 0)
+        std::printf("  [ledger] %-42s +%lld B deliberate growth allowance\n", rel.c_str(),
+                    static_cast<long long>(allow));
       int fails_before = tc.failures;
       tc.check_max_i64(rel + " file_bytes", m.file_bytes,
                        static_cast<int64_t>(std::llround(b.at("file_bytes").as_num() * sz_mul)) + allow);
       tc.check_max_i64(rel + " text_bytes", m.text_bytes,
                        static_cast<int64_t>(std::llround(b.at("text_bytes").as_num() * sz_mul)) + allow);
-      tc.check_max_i64(rel + " eh_frame_bytes", m.eh_frame_bytes,
-                       static_cast<int64_t>(std::llround(b.at("eh_frame_bytes").as_num() * sz_mul)) + small_pad +
-                           allow);
-      tc.check_max_i64(rel + " rela_dyn_bytes", m.rela_dyn_bytes,
-                       static_cast<int64_t>(std::llround(b.at("rela_dyn_bytes").as_num() * sz_mul)) + small_pad +
-                           allow);
+      tc.check_max_i64(
+          rel + " eh_frame_bytes", m.eh_frame_bytes,
+          static_cast<int64_t>(std::llround(b.at("eh_frame_bytes").as_num() * sz_mul)) + small_pad + allow);
+      tc.check_max_i64(
+          rel + " rela_dyn_bytes", m.rela_dyn_bytes,
+          static_cast<int64_t>(std::llround(b.at("rela_dyn_bytes").as_num() * sz_mul)) + small_pad + allow);
       tc.check_max_i64(rel + " exported_dynsyms", m.exported_dynsyms, b.at("exported_dynsyms").as_i64());
       tc.check_max_i64(rel + " dt_needed_count", static_cast<int64_t>(m.dt_needed.size()),
                        b.at("dt_needed_count").as_i64());
@@ -1471,7 +1475,7 @@ int main(int argc, char **argv) {
   check_bm("traj_build", bm.traj_build);
 
   if (run_ab) {
-    std::printf("=== 4b. Interleaved A/A + A/B Statistical Control (Wilcoxon + MAD, 15 rounds) ===\n");
+    std::printf("=== 4b. Interleaved A/A Noise-Floor Statistical Control (Wilcoxon + MAD, 15 rounds) ===\n");
     constexpr int kR = 15;
     std::vector<double> a_occ, aa_occ, b_occ, a_lio, aa_lio, b_lio;
     for (int r = 0; r < kR; ++r) {

@@ -30,11 +30,11 @@
   "elf": {
     "autonomy/ironlark-autonomy": {
       "dt_needed_count": 4,
-      "eh_frame_bytes": 40744,
+      "eh_frame_bytes": 40756,
       "exported_dynsyms": 1,
-      "file_bytes": 488392,
+      "file_bytes": 488296,
       "rela_dyn_bytes": 1424,
-      "text_bytes": 412630
+      "text_bytes": 412518
     },
     "controllers/flight_bridge/flight_bridge": {
       "dt_needed_count": 5,
