@@ -1211,8 +1211,10 @@ inline std::shared_ptr<Trajectory> retime(const Trajectory &traj, double t_r, co
                                           bool allow_unknown = true) {
   State start = traj.sample(t_r);
   auto geo = rest_of(traj, t_r);
-  if (!geo) return rest(t_r, start.p, start.yaw);
-  return timed(t_r, std::move(*geo), &view, lim, start, allow_unknown, traj.goal, traj.poly);
+  if (!geo) {
+    return (kernels::v3_norm(start.v) < 1e-3) ? rest(t_r, start.p, start.yaw) : nullptr;
+  }
+  return timed(t_r, std::move(*geo), &view, lim, start, allow_unknown, traj.goal, traj.poly, true);
 }
 
 inline std::shared_ptr<Trajectory> build(const std::vector<Vec3> &poly, const State &start, const MapView *view,
@@ -1484,61 +1486,85 @@ inline std::shared_ptr<Trajectory> brake(const Trajectory &traj, double t_r, con
     v = v_new;
     if (v <= 0.0) break;
   }
-  auto geo = rest_of(traj, t_r, std::min(traj.s.back(), s_r + 1.5 * s + 0.25));
-  if (!geo || geo->s.size() < 2) return rest(t_r, st.p, st.yaw);
-
-  auto &sc = traj_scratch();
-  auto &v_cap = sc.v_cap;
-  v_cap.assign(geo->s.size(), v_r + 1.0);
-  Profile prof = speed_profile(geo->s, v_cap, v_r, a_r, lim);
-  if (turnaround) {
-    if (auto ts = turnaround_stop(prof, lim)) {
-      prof = std::move(*ts);
-      double end_s = prof.s.back();
-      size_t idx = static_cast<size_t>(std::lower_bound(geo->s.begin(), geo->s.end(), end_s) - geo->s.begin());
-      auto [pe, te, ke] = traj.geo(s_r + end_s);
-      double kc_end = (idx < geo->kc.size()) ? geo->kc[idx] : 0.0;
-      geo->P.resize(idx);
-      geo->T.resize(idx);
-      geo->K.resize(idx);
-      geo->kc.resize(idx);
-      geo->s.resize(idx);
-      geo->P.push_back(pe);
-      geo->T.push_back(te);
-      geo->K.push_back(ke);
-      geo->kc.push_back(kc_end);
-      geo->s.push_back(end_s);
-    }
-  }
-  bool pinned = false;
-  if (prof.s.size() >= 2) {
-    for (size_t i = prof.s.size() - 1; i-- > 0;) {
-      if (prof.s[i] < geo->s.back() - 1e-6) break;
-      if (prof.v[i] > 0.05) {
-        pinned = true;
-        break;
-      }
-    }
-  }
   double rem_t = std::max(0.0, traj.t_motion_end() - t_r);
-  double prof_t = static_cast<double>(prof.s.empty() ? 0 : prof.s.size() - 1) * DT;
-  if ((pinned || prof_t > rem_t + 1e-9) && rem_t > 1e-6) {
-    if (auto geo_rem = rest_of(traj, t_r)) {
-      geo = std::move(geo_rem);
-      int n_rem = std::max(1, static_cast<int>(std::ceil(rem_t / DT)));
-      prof.s.resize(static_cast<size_t>(n_rem + 1));
-      prof.v.resize(static_cast<size_t>(n_rem + 1));
-      prof.a.resize(static_cast<size_t>(n_rem + 1));
-      for (int k = 0; k < n_rem; ++k) {
-        auto arc = traj.arc_at(t_r + k * DT);
-        prof.s[static_cast<size_t>(k)] = std::clamp(arc[0] - s_r, 0.0, geo->s.back());
-        prof.v[static_cast<size_t>(k)] = arc[1];
-        prof.a[static_cast<size_t>(k)] = arc[2];
-      }
-      prof.s.back() = geo->s.back();
-      prof.v.back() = 0.0;
-      prof.a.back() = 0.0;
+  auto geo = rest_of(traj, t_r, std::min(traj.s.back(), s_r + 1.5 * s + 0.25));
+  auto &sc = traj_scratch();
+  Profile prof;
+  bool slice_existing = false;
+  if (!geo || geo->s.size() < 2) {
+    if (rem_t <= 1e-6) return rest(t_r, st.p, st.yaw);
+    auto [p0, t0_tan, k0] = traj.geo(s_r);
+    Geometry g_tiny;
+    g_tiny.P = {p0};
+    g_tiny.T = {t0_tan};
+    g_tiny.K = {k0};
+    g_tiny.s = {0.0};
+    g_tiny.kc = {0.0};
+    if (traj.s.back() > s_r + 1e-7) {
+      auto [pe, te, ke] = traj.geo(traj.s.back());
+      g_tiny.P.push_back(pe);
+      g_tiny.T.push_back(te);
+      g_tiny.K.push_back(ke);
+      g_tiny.s.push_back(traj.s.back() - s_r);
+      g_tiny.kc.push_back(0.0);
     }
+    geo = std::move(g_tiny);
+    slice_existing = true;
+  } else {
+    auto &v_cap = sc.v_cap;
+    v_cap.assign(geo->s.size(), v_r + 1.0);
+    prof = speed_profile(geo->s, v_cap, v_r, a_r, lim);
+    if (turnaround) {
+      if (auto ts = turnaround_stop(prof, lim)) {
+        prof = std::move(*ts);
+        double end_s = prof.s.back();
+        size_t idx = static_cast<size_t>(std::lower_bound(geo->s.begin(), geo->s.end(), end_s) - geo->s.begin());
+        auto [pe, te, ke] = traj.geo(s_r + end_s);
+        double kc_end = (idx < geo->kc.size()) ? geo->kc[idx] : 0.0;
+        geo->P.resize(idx);
+        geo->T.resize(idx);
+        geo->K.resize(idx);
+        geo->kc.resize(idx);
+        geo->s.resize(idx);
+        geo->P.push_back(pe);
+        geo->T.push_back(te);
+        geo->K.push_back(ke);
+        geo->kc.push_back(kc_end);
+        geo->s.push_back(end_s);
+      }
+    }
+    bool pinned = false;
+    if (prof.s.size() >= 2) {
+      for (size_t i = prof.s.size() - 1; i-- > 0;) {
+        if (prof.s[i] < geo->s.back() - 1e-6) break;
+        if (prof.v[i] > 0.05) {
+          pinned = true;
+          break;
+        }
+      }
+    }
+    double prof_t = static_cast<double>(prof.s.empty() ? 0 : prof.s.size() - 1) * DT;
+    if ((pinned || prof_t > rem_t + 1e-9) && rem_t > 1e-6) {
+      if (auto geo_rem = rest_of(traj, t_r)) {
+        geo = std::move(geo_rem);
+        slice_existing = true;
+      }
+    }
+  }
+  if (slice_existing) {
+    int n_rem = std::max(1, static_cast<int>(std::ceil(rem_t / DT)));
+    prof.s.resize(static_cast<size_t>(n_rem + 1));
+    prof.v.resize(static_cast<size_t>(n_rem + 1));
+    prof.a.resize(static_cast<size_t>(n_rem + 1));
+    for (int k = 0; k < n_rem; ++k) {
+      auto arc = traj.arc_at(t_r + k * DT);
+      prof.s[static_cast<size_t>(k)] = std::clamp(arc[0] - s_r, 0.0, geo->s.back());
+      prof.v[static_cast<size_t>(k)] = arc[1];
+      prof.a[static_cast<size_t>(k)] = arc[2];
+    }
+    prof.s.back() = geo->s.back();
+    prof.v.back() = 0.0;
+    prof.a.back() = 0.0;
   }
   double stop_yaw = kernels::wrap_angle(st.yaw + st.yaw_rate * std::abs(st.yaw_rate) / (2.0 * lim.yaw_acc));
   sc.hd.assign(prof.s.size(), stop_yaw);

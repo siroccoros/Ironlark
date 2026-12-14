@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -141,6 +142,13 @@ public:
       ::close(fd);
     }
     if (accept_thread_.joinable()) accept_thread_.join();
+    {
+      std::lock_guard<std::mutex> lk(clients_mu_);
+      for (int cfd : active_fds_)
+        ::shutdown(cfd, SHUT_RDWR);
+    }
+    std::unique_lock<std::mutex> lk(clients_mu_);
+    clients_cv_.wait(lk, [&] { return active_clients_ == 0; });
   }
 
 private:
@@ -184,6 +192,36 @@ private:
   }
 
   void handle_client(int fd) {
+    struct ClientGuard {
+      GcsServer *srv;
+      int fd;
+      ~ClientGuard() {
+        ::close(fd);
+        std::lock_guard<std::mutex> lk(srv->clients_mu_);
+        auto &v = srv->active_fds_;
+        for (size_t i = 0; i < v.size(); ++i) {
+          if (v[i] == fd) {
+            v[i] = v.back();
+            v.pop_back();
+            break;
+          }
+        }
+        --srv->active_clients_;
+        if (srv->active_clients_ == 0) srv->clients_cv_.notify_all();
+      }
+    } guard{this, fd};
+
+    auto recv_some = [&](char *dst, size_t cap) -> ssize_t {
+      while (!stop_.load(std::memory_order_acquire)) {
+        struct pollfd pfd{fd, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, 50);
+        if (pr == 0 || (pr < 0 && errno == EINTR)) continue;
+        if (pr < 0) return -1;
+        return ::recv(fd, dst, cap, 0);
+      }
+      return 0;
+    };
+
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     struct timeval tv{30, 0};
@@ -199,16 +237,10 @@ private:
     while (!stop_.load(std::memory_order_acquire)) {
       size_t hdr_end = buf.find("\r\n\r\n");
       while (hdr_end == std::string::npos) {
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n <= 0) {
-          ::close(fd);
-          return;
-        }
+        ssize_t n = recv_some(tmp, sizeof(tmp));
+        if (n <= 0) return;
         buf.append(tmp, static_cast<size_t>(n));
-        if (buf.size() > 65536) {
-          ::close(fd);
-          return;
-        }
+        if (buf.size() > 65536) return;
         hdr_end = buf.find("\r\n\r\n");
       }
 
@@ -217,10 +249,7 @@ private:
       std::string_view req_line = req_hdr.substr(0, line_end);
       size_t sp1 = req_line.find(' ');
       size_t sp2 = (sp1 != std::string_view::npos) ? req_line.find(' ', sp1 + 1) : std::string_view::npos;
-      if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) {
-        ::close(fd);
-        return;
-      }
+      if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) return;
       std::string method(req_line.substr(0, sp1));
       std::string target(req_line.substr(sp1 + 1, sp2 - sp1 - 1));
       std::string version(req_line.substr(sp2 + 1));
@@ -240,7 +269,16 @@ private:
         while (!v.empty() && (v.front() == ' ' || v.front() == '\t'))
           v.remove_prefix(1);
         if (k == "content-length") {
-          content_len = static_cast<size_t>(std::strtoull(std::string(v).c_str(), nullptr, 10));
+          while (!v.empty() && (v.back() == ' ' || v.back() == '\t'))
+            v.remove_suffix(1);
+          if (v.empty()) return;
+          size_t parsed = 0;
+          for (char ch : v) {
+            if (ch < '0' || ch > '9') return;
+            if (parsed > 1024 * 1024) return;
+            parsed = parsed * 10 + static_cast<size_t>(ch - '0');
+          }
+          content_len = parsed;
         } else if (k == "if-none-match") {
           if_none_match = std::string(v);
         } else if (k == "connection") {
@@ -253,16 +291,10 @@ private:
       }
 
       size_t body_start = hdr_end + 4;
-      if (content_len > 1024 * 1024) {
-        ::close(fd);
-        return;
-      }
+      if (content_len > 1024 * 1024) return;
       while (buf.size() < body_start + content_len) {
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n <= 0) {
-          ::close(fd);
-          return;
-        }
+        ssize_t n = recv_some(tmp, sizeof(tmp));
+        if (n <= 0) return;
         buf.append(tmp, static_cast<size_t>(n));
       }
       std::string body = buf.substr(body_start, content_len);
@@ -306,7 +338,10 @@ private:
             if (amp == std::string::npos) break;
             p0 = amp + 1;
           }
-          if (cbs_.camera_frame(after, 150, cam_frame) && cam_frame.seq != after) {
+          if (cbs_.camera_frame(after, 150, cam_frame) && cam_frame.seq != after && cam_frame.width > 0 &&
+              cam_frame.height > 0 &&
+              cam_frame.bgra.size() >=
+                  static_cast<size_t>(cam_frame.width) * static_cast<size_t>(cam_frame.height) * 4) {
             const uint8_t *raw_ptr = cam_frame.bgra.data();
             size_t raw_len = cam_frame.bgra.size();
             int w = cam_frame.width, h = cam_frame.height;
@@ -367,7 +402,6 @@ private:
 
       if (!keep_alive) break;
     }
-    ::close(fd);
   }
 
   void accept_loop() {
@@ -379,6 +413,15 @@ private:
       if (r <= 0) continue;
       int cfd = ::accept(lfd, nullptr, nullptr);
       if (cfd < 0) continue;
+      {
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        if (stop_.load(std::memory_order_acquire)) {
+          ::close(cfd);
+          break;
+        }
+        active_fds_.push_back(cfd);
+        ++active_clients_;
+      }
       std::thread(&GcsServer::handle_client, this, cfd).detach();
     }
   }
@@ -387,6 +430,10 @@ private:
   GcsCallbacks cbs_;
   std::atomic<int> listen_fd_{-1};
   std::atomic<bool> stop_{false};
+  std::mutex clients_mu_;
+  std::condition_variable clients_cv_;
+  std::vector<int> active_fds_;
+  int active_clients_ = 0;
   std::thread accept_thread_;
 };
 

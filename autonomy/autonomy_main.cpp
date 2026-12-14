@@ -1071,7 +1071,7 @@ public:
     return "completed";
   }
 
-  void write_report(const fs::path &run_dir, bool passed, const std::string &error) {
+  __attribute__((noinline, cold)) void write_report(const fs::path &run_dir, bool passed, const std::string &error) {
     int scan_count = 0;
     auto lio_trace = perception_.lio_log_snapshot(scan_count);
     {
