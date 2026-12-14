@@ -1,4 +1,22 @@
 {
+  "allocs": {
+    "astar_shortcut_bytes": 1200,
+    "astar_shortcut_count": 3,
+    "lio_icp_bytes": 0,
+    "lio_icp_count": 0,
+    "map_clear2d_bytes": 0,
+    "map_clear2d_count": 0,
+    "occ_frontiers_bytes": 576,
+    "occ_frontiers_count": 2,
+    "occ_inflate_bytes": 0,
+    "occ_inflate_count": 0,
+    "occ_slice2d_bytes": 0,
+    "occ_slice2d_count": 0,
+    "occ_update_bytes": 0,
+    "occ_update_count": 0,
+    "traj_build_bytes": 1662216,
+    "traj_build_count": 62
+  },
   "bench": {
     "astar_shortcut_us": 65.0,
     "lio_icp_us": 745.0,
@@ -62,6 +80,10 @@
   "flights": {
     "canyon_s7": {
       "airborne_s_max": 82.1,
+      "autonomy_cpu_s_max": 11.35,
+      "autonomy_max_fds_max": 11,
+      "autonomy_max_threads_max": 5,
+      "autonomy_peak_pss_kb_max": 48000,
       "frontiers_visited_min": 1,
       "interior_free_volume_m3_min": 263.2,
       "jerk_xy_p95_max": 3.03,
@@ -82,6 +104,10 @@
     },
     "compound_s7": {
       "airborne_s_max": 120.5,
+      "autonomy_cpu_s_max": 12.77,
+      "autonomy_max_fds_max": 11,
+      "autonomy_max_threads_max": 5,
+      "autonomy_peak_pss_kb_max": 48000,
       "frontiers_visited_min": 1,
       "interior_free_volume_m3_min": 306.8,
       "jerk_xy_p95_max": 3.12,
@@ -102,6 +128,10 @@
     },
     "mission_s11": {
       "airborne_s_max": 100.6,
+      "autonomy_cpu_s_max": 16.96,
+      "autonomy_max_fds_max": 11,
+      "autonomy_max_threads_max": 5,
+      "autonomy_peak_pss_kb_max": 49500,
       "frontiers_visited_min": 1,
       "interior_free_volume_m3_min": 235.9,
       "jerk_xy_p95_max": 3.21,
@@ -122,6 +152,10 @@
     },
     "mission_s7": {
       "airborne_s_max": 95.4,
+      "autonomy_cpu_s_max": 13.7,
+      "autonomy_max_fds_max": 11,
+      "autonomy_max_threads_max": 5,
+      "autonomy_peak_pss_kb_max": 48000,
       "frontiers_visited_min": 1,
       "interior_free_volume_m3_min": 236.0,
       "jerk_xy_p95_max": 3.47,
@@ -142,6 +176,10 @@
     },
     "warehouse_s7": {
       "airborne_s_max": 150.5,
+      "autonomy_cpu_s_max": 20.74,
+      "autonomy_max_fds_max": 11,
+      "autonomy_max_threads_max": 5,
+      "autonomy_peak_pss_kb_max": 49500,
       "frontiers_visited_min": 1,
       "interior_free_volume_m3_min": 317.1,
       "jerk_xy_p95_max": 2.9,
