@@ -419,6 +419,8 @@ public:
     if (map) map->inflated_obstacles();
   }
 
+  void invalidate_cache() const { clear2d_ready_ = false; }
+
   const std::vector<double> &clear2d() const {
     if (!clear2d_ready_) {
       int z0 = std::max(0, static_cast<int>((band.first - map->origin[2]) / map->resolution));

@@ -149,15 +149,19 @@ public:
   bool wait_camera(uint64_t after_seq, int timeout_ms, uint64_t &out_seq, int &out_w, int &out_h, int64_t &out_recv_ms,
                    std::vector<uint8_t> &out_buf) {
     std::unique_lock<std::mutex> lk(cam_mu_);
-    bool ok = cam_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
-      return (cam_seq_ != 0 && cam_seq_ != after_seq) || stop_.load(std::memory_order_acquire);
-    });
-    if (stop_.load(std::memory_order_acquire) || !ok || cam_seq_ == 0 || cam_seq_ == after_seq) return false;
+    bool ready = (cam_seq_ != 0 && cam_seq_ != after_seq);
+    if (!ready && timeout_ms > 0) {
+      ready = cam_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
+        return (cam_seq_ != 0 && cam_seq_ != after_seq) || stop_.load(std::memory_order_acquire);
+      });
+    }
+    if (stop_.load(std::memory_order_acquire) || !ready || cam_seq_ == 0 || cam_seq_ == after_seq) return false;
+    if (cam_data_.size() <= 4) return false;
     out_seq = cam_seq_;
     out_w = cam_w_;
     out_h = cam_h_;
     out_recv_ms = cam_recv_ms_;
-    out_buf = cam_data_;
+    out_buf.assign(cam_data_.begin() + 4, cam_data_.end());
     return !out_buf.empty();
   }
 
@@ -183,7 +187,8 @@ private:
     }
 
     std::vector<uint8_t> scratch;
-    scratch.reserve(capture_camera_ ? (640 * 480 * 4 + 64) : (256 * 1024));
+    scratch.reserve(256 * 1024);
+    if (capture_camera_) cam_scratch_.reserve(640 * 480 * 4 + 4);
 
     while (!stop_.load(std::memory_order_acquire)) {
       auto st = reader.read_next(
@@ -207,13 +212,13 @@ private:
               on_lidar(stamp, scratch.data() + 4, static_cast<int>(count));
             } else if (wh.kind == ironlark::KIND_IMAGE && capture_camera_) {
               if (wh.length < 4) return;
-              scratch.resize(wh.length);
-              if (copy_payload(scratch.data(), wh.length) != wh.length) return;
+              cam_scratch_.resize(wh.length);
+              if (copy_payload(cam_scratch_.data(), wh.length) != wh.length) return;
               uint16_t dims[2];
-              std::memcpy(dims, scratch.data(), 4);
+              std::memcpy(dims, cam_scratch_.data(), 4);
               size_t expected = static_cast<size_t>(dims[0]) * static_cast<size_t>(dims[1]) * 4;
-              if (4 + expected != scratch.size()) return;
-              on_camera(dims[0], dims[1], scratch.data() + 4, expected);
+              if (4 + expected != cam_scratch_.size()) return;
+              on_camera_swap(dims[0], dims[1]);
             }
           },
           &stop_);
@@ -305,13 +310,13 @@ private:
     lidar_cv_.notify_all();
   }
 
-  void on_camera(int w, int h, const uint8_t *bgra, size_t bytes) {
+  void on_camera_swap(int w, int h) {
     int64_t recv_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
             .count();
     {
       std::lock_guard<std::mutex> lk(cam_mu_);
-      cam_data_.assign(bgra, bgra + bytes);
+      cam_data_.swap(cam_scratch_);
       cam_w_ = w;
       cam_h_ = h;
       cam_recv_ms_ = recv_ms;
@@ -349,7 +354,7 @@ private:
 
   std::mutex cam_mu_;
   std::condition_variable cam_cv_;
-  std::vector<uint8_t> cam_data_;
+  std::vector<uint8_t> cam_data_, cam_scratch_;
   int cam_w_ = 0, cam_h_ = 0;
   int64_t cam_recv_ms_ = 0;
   uint64_t cam_seq_ = 0;

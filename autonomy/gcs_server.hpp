@@ -72,26 +72,31 @@ inline std::string base64_encode(const uint8_t *data, size_t len) {
   return out;
 }
 
-inline std::string encode_map_slice_json(const nav::OccupancyMap &occ, double z_lo = 1.1, double z_hi = 3.2) {
-  std::vector<uint8_t> cells;
-  occ.slice_2d(z_lo, z_hi, cells);
+inline std::string encode_map_slice_json(int nx, int ny, const kernels::Vec3 &origin, double resolution,
+                                         const std::vector<uint8_t> &cells) {
   std::string b64 = base64_encode(cells.data(), cells.size());
   std::string out;
   out.reserve(b64.size() + 128);
   out += "{\"nx\":";
-  json::append_i64(out, occ.nx);
+  json::append_i64(out, nx);
   out += ",\"ny\":";
-  json::append_i64(out, occ.ny);
+  json::append_i64(out, ny);
   out += ",\"origin\":[";
-  json::append_num(out, occ.origin[0]);
+  json::append_num(out, origin[0]);
   out += ',';
-  json::append_num(out, occ.origin[1]);
+  json::append_num(out, origin[1]);
   out += "],\"resolution\":";
-  json::append_num(out, occ.resolution);
+  json::append_num(out, resolution);
   out += ",\"data_b64\":\"";
   out += b64;
   out += "\"}";
   return out;
+}
+
+inline std::string encode_map_slice_json(const nav::OccupancyMap &occ, double z_lo = 1.1, double z_hi = 3.2) {
+  std::vector<uint8_t> cells;
+  occ.slice_2d(z_lo, z_hi, cells);
+  return encode_map_slice_json(occ.nx, occ.ny, occ.origin, occ.resolution, cells);
 }
 
 struct GcsCallbacks {
