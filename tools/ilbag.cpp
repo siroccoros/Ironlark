@@ -12,8 +12,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -150,26 +148,38 @@ int cmd_record(const std::string &shm_name, const fs::path &bag_dir) {
   reader.detach();
 
   double dur_s = (first_ns >= 0 && last_ns >= first_ns) ? ((last_ns - first_ns) * 1e-9) : 0.0;
-  std::ofstream mf(bag_dir / "metadata.json", std::ios::binary | std::ios::trunc);
-  mf << "{\n"
-     << "  \"format\": \"ilbag\",\n"
-     << "  \"version\": " << kBagVersion << ",\n"
-     << "  \"step_ms\": " << fh.step_ms << ",\n"
-     << "  \"messages\": " << total_msgs << ",\n"
-     << "  \"duration_s\": " << dur_s << ",\n"
-     << "  \"raw_bytes\": " << raw_bytes << ",\n"
-     << "  \"compressed_bytes\": " << comp_bytes << ",\n"
-     << "  \"topics\": {\n"
-     << "    \"/clock\": " << counts[ironlark::KIND_CLOCK] << ",\n"
-     << "    \"/imu/data\": " << counts[ironlark::KIND_IMU] << ",\n"
-     << "    \"/lidar/points\": " << counts[ironlark::KIND_LIDAR] << ",\n"
-     << "    \"/camera/image_raw\": " << counts[ironlark::KIND_IMAGE] << ",\n"
-     << "    \"/camera/camera_info\": " << counts[ironlark::KIND_IMAGE] << ",\n"
-     << "    \"/tf_static\": 1,\n"
-     << "    \"/ground_truth/pose\": " << counts[ironlark::KIND_TRUTH] << ",\n"
-     << "    \"/ground_truth/velocity\": " << counts[ironlark::KIND_TRUTH] << "\n"
-     << "  }\n"
-     << "}\n";
+  if (FILE *mf = std::fopen((bag_dir / "metadata.json").c_str(), "wb")) {
+    std::fprintf(mf,
+                 "{\n"
+                 "  \"format\": \"ilbag\",\n"
+                 "  \"version\": %u,\n"
+                 "  \"step_ms\": %u,\n"
+                 "  \"messages\": %llu,\n"
+                 "  \"duration_s\": %.12g,\n"
+                 "  \"raw_bytes\": %llu,\n"
+                 "  \"compressed_bytes\": %llu,\n"
+                 "  \"topics\": {\n"
+                 "    \"/clock\": %llu,\n"
+                 "    \"/imu/data\": %llu,\n"
+                 "    \"/lidar/points\": %llu,\n"
+                 "    \"/camera/image_raw\": %llu,\n"
+                 "    \"/camera/camera_info\": %llu,\n"
+                 "    \"/tf_static\": 1,\n"
+                 "    \"/ground_truth/pose\": %llu,\n"
+                 "    \"/ground_truth/velocity\": %llu\n"
+                 "  }\n"
+                 "}\n",
+                 kBagVersion, fh.step_ms, static_cast<unsigned long long>(total_msgs), dur_s,
+                 static_cast<unsigned long long>(raw_bytes), static_cast<unsigned long long>(comp_bytes),
+                 static_cast<unsigned long long>(counts[ironlark::KIND_CLOCK]),
+                 static_cast<unsigned long long>(counts[ironlark::KIND_IMU]),
+                 static_cast<unsigned long long>(counts[ironlark::KIND_LIDAR]),
+                 static_cast<unsigned long long>(counts[ironlark::KIND_IMAGE]),
+                 static_cast<unsigned long long>(counts[ironlark::KIND_IMAGE]),
+                 static_cast<unsigned long long>(counts[ironlark::KIND_TRUTH]),
+                 static_cast<unsigned long long>(counts[ironlark::KIND_TRUTH]));
+    std::fclose(mf);
+  }
   return 0;
 }
 
@@ -272,9 +282,11 @@ private:
 
 int cmd_info(const fs::path &bag_dir) {
   const fs::path meta_path = bag_dir / "metadata.json";
-  if (fs::is_regular_file(meta_path)) {
-    std::ifstream f(meta_path);
-    std::cout << f.rdbuf();
+  if (FILE *f = std::fopen(meta_path.c_str(), "rb")) {
+    char buf[4096];
+    while (size_t n = std::fread(buf, 1, sizeof(buf), f))
+      std::fwrite(buf, 1, n, stdout);
+    std::fclose(f);
     return 0;
   }
   BagDecompressor dec(bag_dir / "recording.ilbag");

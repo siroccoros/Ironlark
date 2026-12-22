@@ -672,7 +672,7 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
               200,
               [&](const ironlark::WireHeader &wh, auto &&copy) {
                 buf.resize(wh.length);
-                copy(buf.data(), wh.length);
+                if (copy(buf.data(), wh.length) != wh.length) return;
                 if (wh.length < 8) {
                   bad.fetch_add(1);
                   return;

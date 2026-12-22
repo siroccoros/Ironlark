@@ -165,6 +165,12 @@ private:
   void reader_loop() {
     ironlark::ShmReader reader;
     if (!reader.attach(shm_name_, /*lossless=*/false, 60000, &stop_)) {
+      if (!stop_.load(std::memory_order_acquire)) {
+        std::fprintf(stderr, "NativeShmSub: failed to attach to %s\n", shm_name_.c_str());
+      }
+      lidar_cv_.notify_all();
+      imu_cv_.notify_all();
+      cam_cv_.notify_all();
       return;
     }
 
@@ -189,12 +195,12 @@ private:
             if (wh.kind == ironlark::KIND_IMU) {
               if (wh.length < 80) return;
               double vals[10];
-              copy_payload(vals, sizeof(vals));
+              if (copy_payload(vals, sizeof(vals)) < sizeof(vals)) return;
               on_imu(stamp, vals[4], vals[5], vals[6], vals[7], vals[8], vals[9]);
             } else if (wh.kind == ironlark::KIND_LIDAR) {
               if (wh.length < 4) return;
               scratch.resize(wh.length);
-              copy_payload(scratch.data(), wh.length);
+              if (copy_payload(scratch.data(), wh.length) != wh.length) return;
               uint32_t count = 0;
               std::memcpy(&count, scratch.data(), 4);
               if (count == 0 || 4 + static_cast<size_t>(count) * 20 > scratch.size()) return;
@@ -202,7 +208,7 @@ private:
             } else if (wh.kind == ironlark::KIND_IMAGE && capture_camera_) {
               if (wh.length < 4) return;
               scratch.resize(wh.length);
-              copy_payload(scratch.data(), wh.length);
+              if (copy_payload(scratch.data(), wh.length) != wh.length) return;
               uint16_t dims[2];
               std::memcpy(dims, scratch.data(), 4);
               size_t expected = static_cast<size_t>(dims[0]) * static_cast<size_t>(dims[1]) * 4;

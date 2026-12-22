@@ -228,6 +228,8 @@ public:
 
     // Wait for any active lossless reader so we never overwrite unread recorded data.
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(backpressure_timeout_ms);
+    bool waiting = false;
+    uint32_t seq = 0;
     for (;;) {
       bool blocked = false;
       for (int i = 0; i < kShmMaxReaders; ++i) {
@@ -240,26 +242,20 @@ public:
           }
         }
       }
-      if (!blocked) break;
-      if (std::chrono::steady_clock::now() >= deadline) return false;
-      uint32_t seq = hdr_->space_seq.load(std::memory_order_acquire);
-      hdr_->writer_waiting.fetch_add(1, std::memory_order_acq_rel);
-      // Re-check once after incrementing writer_waiting to avoid lost wakeup.
-      bool still_blocked = false;
-      for (int i = 0; i < kShmMaxReaders; ++i) {
-        if (hdr_->readers[i].state.load(std::memory_order_acquire) == 1 &&
-            hdr_->readers[i].lossless.load(std::memory_order_relaxed) != 0) {
-          uint64_t rpos = hdr_->readers[i].read_pos.load(std::memory_order_acquire);
-          if (wpos - rpos + frame_bytes > kShmRingBytes - 64) {
-            still_blocked = true;
-            break;
-          }
-        }
+      if (!blocked) {
+        if (waiting) hdr_->writer_waiting.fetch_sub(1, std::memory_order_acq_rel);
+        break;
       }
-      if (still_blocked) {
-        futex_wait(&hdr_->space_seq, seq, 10);
+      if (!waiting) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        seq = hdr_->space_seq.load(std::memory_order_acquire);
+        hdr_->writer_waiting.fetch_add(1, std::memory_order_acq_rel);
+        waiting = true;
+        continue;
       }
+      futex_wait(&hdr_->space_seq, seq, 10);
       hdr_->writer_waiting.fetch_sub(1, std::memory_order_acq_rel);
+      waiting = false;
     }
 
     WireHeader wh;
@@ -436,26 +432,36 @@ public:
       if (cancel && cancel->load(std::memory_order_acquire)) return ReadStatus::Eof;
       uint64_t wpos = hdr_->write_pos.load(std::memory_order_acquire);
       if (read_pos_ < wpos) {
-        // For realtime (lossy) readers, if writer lapped us, jump forward cleanly.
-        if (!lossless_ && wpos - read_pos_ > kShmRingBytes - 65536) {
-          read_pos_ = wpos;
+        WireHeader wh;
+        ring_read_bytes(ring_, read_pos_, &wh, sizeof(wh));
+        if (!lossless_ && hdr_->write_pos.load(std::memory_order_acquire) - read_pos_ > kShmRingBytes - 65536) {
+          read_pos_ = hdr_->write_pos.load(std::memory_order_acquire);
           hdr_->readers[slot_].read_pos.store(read_pos_, std::memory_order_release);
           continue;
         }
-        WireHeader wh;
-        ring_read_bytes(ring_, read_pos_, &wh, sizeof(wh));
-        if (wh.magic[0] != 'I' || wh.magic[1] != 'R' || wh.magic[2] != 'L' || wh.magic[3] != 'K') {
+        if (wh.magic[0] != 'I' || wh.magic[1] != 'R' || wh.magic[2] != 'L' || wh.magic[3] != 'K' ||
+            wh.length >= kShmRingBytes - sizeof(WireHeader)) {
           return ReadStatus::Error;
         }
         const size_t frame_bytes = align8(sizeof(WireHeader) + wh.length);
         const uint64_t payload_pos = read_pos_ + sizeof(WireHeader);
+        bool torn = false;
         auto copy_payload = [&](void *dst, size_t max_len) -> size_t {
           size_t n = std::min(static_cast<size_t>(wh.length), max_len);
           if (n > 0) ring_read_bytes(ring_, payload_pos, dst, n);
+          if (is_lapped()) {
+            torn = true;
+            return 0;
+          }
           return n;
         };
         on_payload(wh, copy_payload);
 
+        if (torn) {
+          read_pos_ = hdr_->write_pos.load(std::memory_order_acquire);
+          hdr_->readers[slot_].read_pos.store(read_pos_, std::memory_order_release);
+          continue;
+        }
         read_pos_ += frame_bytes;
         ++count_;
         hdr_->readers[slot_].read_pos.store(read_pos_, std::memory_order_release);
@@ -515,6 +521,10 @@ public:
   }
 
 private:
+  bool is_lapped() const noexcept {
+    return !lossless_ && hdr_->write_pos.load(std::memory_order_acquire) - read_pos_ > kShmRingBytes - 65536;
+  }
+
   std::string name_;
   int fd_ = -1;
   uint8_t *base_ = nullptr;
