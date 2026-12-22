@@ -32,6 +32,7 @@
 
 #include "json_mini.hpp"
 #include "math_kernels.hpp"
+#include "../sensing/mavlink_crc.hpp"
 
 namespace ironlark::mav {
 
@@ -58,17 +59,7 @@ constexpr uint32_t MAVLINK_MSG_ID_POSITION_TARGET_LOCAL_NED = 85;
 constexpr uint16_t MASK_PVA_YAW_RATE = 0x0000;
 
 inline uint16_t crc16_x25(const uint8_t *data, size_t len, uint8_t crc_extra) {
-  uint16_t crc = 0xFFFF;
-  for (size_t i = 0; i < len; ++i) {
-    uint8_t tmp = data[i] ^ static_cast<uint8_t>(crc & 0xFF);
-    tmp ^= static_cast<uint8_t>(tmp << 4);
-    crc = static_cast<uint16_t>((crc >> 8) ^ (static_cast<uint16_t>(tmp) << 8) ^ (static_cast<uint16_t>(tmp) << 3) ^
-                                (tmp >> 4));
-  }
-  uint8_t tmp = crc_extra ^ static_cast<uint8_t>(crc & 0xFF);
-  tmp ^= static_cast<uint8_t>(tmp << 4);
-  return static_cast<uint16_t>((crc >> 8) ^ (static_cast<uint16_t>(tmp) << 8) ^ (static_cast<uint16_t>(tmp) << 3) ^
-                               (tmp >> 4));
+  return ironlark::mavlink_crc16_x25(data, len, crc_extra);
 }
 
 #pragma pack(push, 1)
