@@ -1,6 +1,6 @@
 """Check a recorded flight's sensors: the bag complete, the IMU at rest, and in the empty world the calibration wall.
 
-Runs in the ROS 2 container on a run folder holding a bag (./ironlark check --record):
+Runs natively on a run folder holding a Zstd .ilbag (./ironlark check --record):
 
     ./ironlark check-recording runs/<run>
 
@@ -48,7 +48,7 @@ GROUND_M, CLIMB_M = 0.2, 2.5  # on the ground; past it, the flight climbed (test
 
 def periods(step_ms, config):
     """Each periodic topic's period in nanoseconds: the clock every physics step, ground truth with
-    the IMU (controllers/flight_bridge/sensor_stream.py)."""
+    the IMU (controllers/flight_bridge/flight_bridge.cpp)."""
     ms = {"/clock": step_ms}
     for topics, sensor in (
         (("/imu/data", "/ground_truth/pose", "/ground_truth/velocity"), "imu"),
@@ -291,10 +291,11 @@ def main():
                 w, h = dims2.unpack_from(payload, 0)
                 images[time_ns] = (w, h, w * 4, payload[4:])
 
-    problems = completeness(stamps, expected, heights) or imu_problems(at_rest, config)
+    comp_problems = completeness(stamps, expected, heights)
+    problems = comp_problems or imu_problems(at_rest, config)
     if problems or not calibration_wall:
         report = {
-            "complete": not completeness(stamps, expected, heights),
+            "complete": not comp_problems,
             "imu_samples_at_rest": len(at_rest),
             "problems": problems,
             "passed": not problems,
