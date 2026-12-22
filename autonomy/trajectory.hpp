@@ -835,6 +835,49 @@ inline std::shared_ptr<Trajectory> retime(const Trajectory &traj, double t_r, co
   return timed(t_r, std::move(*geo), &view, lim, start, allow_unknown, traj.goal, traj.poly, true);
 }
 
+inline bool try_push_corner_outward(std::vector<Vec3> &poly2, std::vector<int> &pushed,
+                                    const std::vector<double> &radii, const std::vector<size_t> &order, const Vec3 &q,
+                                    const MapView &view, bool allow_unknown) {
+  for (size_t i : order) {
+    if (pushed[i] >= 3 || radii[i] < 0.7 || kernels::v3_dist(poly2[i], q) >= 3.5) continue;
+    const Vec3 &a_pt = poly2[i - 1];
+    const Vec3 &v_pt = poly2[i];
+    const Vec3 &b_pt = poly2[i + 1];
+    Vec3 u_in = kernels::v3_sub(v_pt, a_pt);
+    Vec3 u_out = kernels::v3_sub(b_pt, v_pt);
+    double l_in = kernels::v3_norm(u_in), l_out = kernels::v3_norm(u_out);
+    if (l_in <= 0.8 || l_out <= 0.8) continue;
+    Vec3 inward = kernels::v3_sub(kernels::v3_scale(u_out, 1.0 / l_out), kernels::v3_scale(u_in, 1.0 / l_in));
+    inward[2] = 0.0;
+    double in_n = kernels::v3_norm(inward);
+    if (in_n <= 0.15) continue;
+    int n_in = std::max(3, static_cast<int>(l_in / 0.15) + 2);
+    int n_out = std::max(3, static_cast<int>(l_out / 0.15) + 2);
+    for (double sp : {0.45, 0.25}) {
+      Vec3 cand_v = kernels::v3_sub(v_pt, kernels::v3_scale(inward, sp / in_n));
+      if (!view.any_blocked_segment(a_pt, cand_v, n_in, allow_unknown) &&
+          !view.any_blocked_segment(cand_v, b_pt, n_out, allow_unknown)) {
+        poly2[i] = cand_v;
+        pushed[i] += 1;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+inline bool lateral_accel_within_limit(const Trajectory &tr, const Limits &lim, std::vector<double> &k_norm) {
+  size_t n = std::min(tr.ps.size(), static_cast<size_t>(2.0 / DT) + 1);
+  k_norm.resize(tr.K.size());
+  for (size_t i = 0; i < tr.K.size(); ++i)
+    k_norm[i] = kernels::v3_norm(tr.K[i]);
+  for (size_t i = 0; i < n; ++i) {
+    double ki = interp1(tr.ps[i], tr.s, k_norm);
+    if (ki * tr.pv[i] * tr.pv[i] > lim.a_lat + 1e-6) return false;
+  }
+  return true;
+}
+
 inline std::shared_ptr<Trajectory> build(const std::vector<Vec3> &poly, const State &start, const MapView *view,
                                          const Limits &lim, double t0, bool allow_unknown = true,
                                          std::optional<Vec3> goal = std::nullopt) {
@@ -862,19 +905,13 @@ inline std::shared_ptr<Trajectory> build(const std::vector<Vec3> &poly, const St
       return nullptr;
     }
     double L_des = std::clamp(0.8 * speed0, 0.3, 2.5);
-    const double factors[5] = {1.0, 1.65, 2.4, 0.6, 0.35};
-    for (double f : factors) {
+    for (double f : {1.0, 1.65, 2.4, 0.6, 0.35}) {
       double L = std::min(L_des * f, 0.5 * first_norm);
-      if (L > 0.05) {
-        bool dup = false;
-        for (int li = 0; li < n_leads; ++li) {
-          if (lead_options[li] && std::abs(*lead_options[li] - L) < 1e-12) {
-            dup = true;
-            break;
-          }
-        }
-        if (!dup) lead_options[n_leads++] = L;
-      }
+      if (L <= 0.05) continue;
+      bool dup = false;
+      for (int li = 0; li < n_leads; ++li)
+        dup = dup || (lead_options[li] && std::abs(*lead_options[li] - L) < 1e-12);
+      if (!dup) lead_options[n_leads++] = L;
     }
   }
   if (n_leads == 0) lead_options[n_leads++] = std::nullopt;
@@ -894,7 +931,7 @@ inline std::shared_ptr<Trajectory> build(const std::vector<Vec3> &poly, const St
       bool skip_first = false;
       if (pts.size() >= 3 && kernels::v3_dist(pts[1], lead_pt) < 1.3 && view != nullptr) {
         int steps = std::max(3, static_cast<int>(kernels::v3_dist(pts[2], lead_pt) / 0.15) + 2);
-        if (!view->any_blocked_segment(lead_pt, pts[2], steps, allow_unknown)) skip_first = true;
+        skip_first = !view->any_blocked_segment(lead_pt, pts[2], steps, allow_unknown);
       }
       poly2.push_back(start.p);
       poly2.push_back(lead_pt);
@@ -916,46 +953,22 @@ inline std::shared_ptr<Trajectory> build(const std::vector<Vec3> &poly, const St
           hit = kernels::traj_first_collision(occ.grid.data(), occ.inflated_obstacles().data(), occ.nx, occ.ny, occ.nz,
                                               occ.origin.data(), occ.resolution, sc.spline_flat.data(), n_sp,
                                               allow_unknown ? 1 : 0);
-          if (hit >= 0) {
-            hit_pt = {sc.spline_flat[hit * 3 + 0], sc.spline_flat[hit * 3 + 1], sc.spline_flat[hit * 3 + 2]};
-          }
+          if (hit >= 0) hit_pt = {sc.spline_flat[hit * 3], sc.spline_flat[hit * 3 + 1], sc.spline_flat[hit * 3 + 2]};
         }
       }
       Geometry geo;
       if (hit < 0) {
         geo = geometry(ctrl);
-        if (view != nullptr) {
-          int hit2 = first_collision(*view, geo.P, allow_unknown);
-          if (hit2 >= 0) {
-            hit = hit2;
-            hit_pt = geo.P[static_cast<size_t>(hit2)];
-          }
-        }
+        if (view != nullptr) hit = first_collision(*view, geo.P, allow_unknown);
+        if (hit >= 0) hit_pt = geo.P[static_cast<size_t>(hit)];
       }
       if (hit < 0) {
         if (speed0 > 0.35 && has_u && kernels::v3_dot(u, geo.T[0]) < 0.85) break;
         auto tr = timed(t0, std::move(geo), view, lim, start, allow_unknown, goal, {}, view != nullptr);
-        if (tr && speed0 > 0.35) {
-          size_t n = std::min(tr->ps.size(), static_cast<size_t>(2.0 / DT) + 1);
-          auto &k_norm = sc.k_norm;
-          k_norm.resize(tr->K.size());
-          for (size_t i = 0; i < tr->K.size(); ++i)
-            k_norm[i] = kernels::v3_norm(tr->K[i]);
-          bool ok_lat = true;
-          for (size_t i = 0; i < n; ++i) {
-            double ki = interp1(tr->ps[i], tr->s, k_norm);
-            if (ki * tr->pv[i] * tr->pv[i] > lim.a_lat + 1e-6) {
-              ok_lat = false;
-              break;
-            }
-          }
-          if (!ok_lat) break;
-        }
-        if (tr) {
-          tr->poly = std::move(pts);
-          return tr;
-        }
-        break;
+        if (!tr) break;
+        if (speed0 > 0.35 && !lateral_accel_within_limit(*tr, lim, sc.k_norm)) break;
+        tr->poly = std::move(pts);
+        return tr;
       }
 
       if (it == 34) {
@@ -969,60 +982,26 @@ inline std::shared_ptr<Trajectory> build(const std::vector<Vec3> &poly, const St
         }
         bool any_r = false;
         for (size_t i = 1; i + 1 < radii.size(); ++i)
-          if (radii[i] > 0.0) any_r = true;
+          any_r = any_r || (radii[i] > 0.0);
         if (!any_r) break;
         radii.assign(poly2.size(), 0.0);
         continue;
       }
 
-      const Vec3 &q = hit_pt;
       order.clear();
       for (size_t i = 1; i + 1 < poly2.size(); ++i)
         order.push_back(i);
       std::sort(order.begin(), order.end(),
-                [&](size_t a, size_t b) { return kernels::v3_dist(poly2[a], q) < kernels::v3_dist(poly2[b], q); });
+                [&](size_t a, size_t b) { return kernels::v3_dist(poly2[a], hit_pt) < kernels::v3_dist(poly2[b], hit_pt); });
 
-      bool adjusted = false;
-      for (size_t i : order) {
-        if (pushed[i] < 3 && radii[i] >= 0.7 && kernels::v3_dist(poly2[i], q) < 3.5) {
-          const Vec3 &a_pt = poly2[i - 1];
-          const Vec3 &v_pt = poly2[i];
-          const Vec3 &b_pt = poly2[i + 1];
-          Vec3 u_in = kernels::v3_sub(v_pt, a_pt);
-          Vec3 u_out = kernels::v3_sub(b_pt, v_pt);
-          double l_in = kernels::v3_norm(u_in), l_out = kernels::v3_norm(u_out);
-          if (l_in > 0.8 && l_out > 0.8) {
-            Vec3 inward = kernels::v3_sub(kernels::v3_scale(u_out, 1.0 / l_out), kernels::v3_scale(u_in, 1.0 / l_in));
-            inward[2] = 0.0;
-            double in_n = kernels::v3_norm(inward);
-            if (in_n > 0.15) {
-              const double steps_push[2] = {0.45, 0.25};
-              for (double sp : steps_push) {
-                Vec3 cand_v = kernels::v3_sub(v_pt, kernels::v3_scale(inward, sp / in_n));
-                int n_in = std::max(3, static_cast<int>(l_in / 0.15) + 2);
-                int n_out = std::max(3, static_cast<int>(l_out / 0.15) + 2);
-                if (!view->any_blocked_segment(a_pt, cand_v, n_in, allow_unknown) &&
-                    !view->any_blocked_segment(cand_v, b_pt, n_out, allow_unknown)) {
-                  poly2[i] = cand_v;
-                  pushed[i] += 1;
-                  adjusted = true;
-                  break;
-                }
-              }
-              if (adjusted) break;
-            }
-          }
-        }
-      }
-      if (adjusted) continue;
+      if (try_push_corner_outward(poly2, pushed, radii, order, hit_pt, *view, allow_unknown)) continue;
 
       bool shrunk = false;
       for (size_t i : order) {
-        if (radii[i] > 0.0) {
-          radii[i] = (radii[i] > 0.30) ? (radii[i] * 0.65) : 0.0;
-          shrunk = true;
-          break;
-        }
+        if (radii[i] <= 0.0) continue;
+        radii[i] = (radii[i] > 0.30) ? (radii[i] * 0.65) : 0.0;
+        shrunk = true;
+        break;
       }
       if (!shrunk) break;
     }

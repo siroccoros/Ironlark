@@ -4,6 +4,7 @@
 // /api/camera.raw (zero-copy bgra8 + legacy half-res rgba8), and POST /api/command.
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -12,13 +13,11 @@
 
 #include <atomic>
 #include <cctype>
-#include <condition_variable>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
 #include <functional>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -134,8 +133,10 @@ public:
     } else {
       bound_port_out = port;
     }
+    int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     listen_fd_ = fd;
-    accept_thread_ = std::thread(&GcsServer::accept_loop, this);
+    serve_thread_ = std::thread(&GcsServer::serve_loop, this);
     return true;
   }
 
@@ -146,17 +147,21 @@ public:
       ::shutdown(fd, SHUT_RDWR);
       ::close(fd);
     }
-    if (accept_thread_.joinable()) accept_thread_.join();
-    {
-      std::lock_guard<std::mutex> lk(clients_mu_);
-      for (int cfd : active_fds_)
-        ::shutdown(cfd, SHUT_RDWR);
-    }
-    std::unique_lock<std::mutex> lk(clients_mu_);
-    clients_cv_.wait(lk, [&] { return active_clients_ == 0; });
+    if (serve_thread_.joinable()) serve_thread_.join();
   }
 
 private:
+  struct Client {
+    int fd = -1;
+    std::string buf;
+    bool closed = false;
+    bool waiting_cam = false;
+    uint64_t cam_after = 0;
+    bool cam_native_bgra = false;
+    bool cam_keep_alive = true;
+    std::chrono::steady_clock::time_point cam_deadline{};
+  };
+
   static bool send_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = static_cast<const uint8_t *>(buf);
     size_t sent = 0;
@@ -166,6 +171,9 @@ private:
         sent += static_cast<size_t>(n);
       } else if (n < 0 && errno == EINTR) {
         continue;
+      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        struct pollfd pfd{fd, POLLOUT, 0};
+        if (::poll(&pfd, 1, 5000) <= 0) return false;
       } else {
         return false;
       }
@@ -173,7 +181,7 @@ private:
     return true;
   }
 
-  static void send_response(int fd, int code, const char *status, const char *ctype, const void *body, size_t len,
+  static bool send_response(int fd, int code, const char *status, const char *ctype, const void *body, size_t len,
                             const std::string &extra_headers = "", bool keep_alive = true) {
     char hdr[512];
     int n = std::snprintf(hdr, sizeof(hdr),
@@ -184,9 +192,9 @@ private:
                           "Connection: %s\r\n"
                           "%s\r\n",
                           code, status, ctype, len, keep_alive ? "keep-alive" : "close", extra_headers.c_str());
-    if (n <= 0) return;
-    if (!send_all(fd, hdr, static_cast<size_t>(n))) return;
-    if (len > 0) send_all(fd, body, len);
+    if (n <= 0) return false;
+    if (!send_all(fd, hdr, static_cast<size_t>(n))) return false;
+    return (len == 0) || send_all(fd, body, len);
   }
 
   static std::string to_lower(std::string_view s) {
@@ -196,250 +204,297 @@ private:
     return out;
   }
 
-  void handle_client(int fd) {
-    struct ClientGuard {
-      GcsServer *srv;
-      int fd;
-      ~ClientGuard() {
-        ::close(fd);
-        std::lock_guard<std::mutex> lk(srv->clients_mu_);
-        auto &v = srv->active_fds_;
-        for (size_t i = 0; i < v.size(); ++i) {
-          if (v[i] == fd) {
-            v[i] = v.back();
-            v.pop_back();
-            break;
-          }
-        }
-        --srv->active_clients_;
-        if (srv->active_clients_ == 0) srv->clients_cv_.notify_all();
-      }
-    } guard{this, fd};
-
-    auto recv_some = [&](char *dst, size_t cap) -> ssize_t {
-      while (!stop_.load(std::memory_order_acquire)) {
-        struct pollfd pfd{fd, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, 50);
-        if (pr == 0 || (pr < 0 && errno == EINTR)) continue;
-        if (pr < 0) return -1;
-        return ::recv(fd, dst, cap, 0);
-      }
-      return 0;
-    };
-
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    struct timeval tv{30, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    std::string buf;
-    buf.reserve(4096);
-    char tmp[4096];
-    nav::CameraFrame cam_frame;
-    std::vector<uint8_t> rgba_half;
-
-    while (!stop_.load(std::memory_order_acquire)) {
-      size_t hdr_end = buf.find("\r\n\r\n");
-      while (hdr_end == std::string::npos) {
-        ssize_t n = recv_some(tmp, sizeof(tmp));
-        if (n <= 0) return;
-        buf.append(tmp, static_cast<size_t>(n));
-        if (buf.size() > 65536) return;
-        hdr_end = buf.find("\r\n\r\n");
-      }
-
-      std::string_view req_hdr(buf.data(), hdr_end);
-      size_t line_end = req_hdr.find("\r\n");
-      std::string_view req_line = req_hdr.substr(0, line_end);
-      size_t sp1 = req_line.find(' ');
-      size_t sp2 = (sp1 != std::string_view::npos) ? req_line.find(' ', sp1 + 1) : std::string_view::npos;
-      if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) return;
-      std::string method(req_line.substr(0, sp1));
-      std::string target(req_line.substr(sp1 + 1, sp2 - sp1 - 1));
-      std::string version(req_line.substr(sp2 + 1));
-
-      size_t content_len = 0;
-      std::string if_none_match;
-      bool keep_alive = (version != "HTTP/1.0");
-      size_t cur = (line_end == std::string_view::npos) ? req_hdr.size() : (line_end + 2);
-      while (cur < req_hdr.size()) {
-        size_t nxt = req_hdr.find("\r\n", cur);
-        std::string_view hline = (nxt == std::string_view::npos) ? req_hdr.substr(cur) : req_hdr.substr(cur, nxt - cur);
-        cur = (nxt == std::string_view::npos) ? req_hdr.size() : (nxt + 2);
-        size_t col = hline.find(':');
-        if (col == std::string_view::npos) continue;
-        std::string k = to_lower(hline.substr(0, col));
-        std::string_view v = hline.substr(col + 1);
-        while (!v.empty() && (v.front() == ' ' || v.front() == '\t'))
-          v.remove_prefix(1);
-        if (k == "content-length") {
-          while (!v.empty() && (v.back() == ' ' || v.back() == '\t'))
-            v.remove_suffix(1);
-          if (v.empty()) return;
-          size_t parsed = 0;
-          for (char ch : v) {
-            if (ch < '0' || ch > '9') return;
-            if (parsed > 1024 * 1024) return;
-            parsed = parsed * 10 + static_cast<size_t>(ch - '0');
-          }
-          content_len = parsed;
-        } else if (k == "if-none-match") {
-          if_none_match = std::string(v);
-        } else if (k == "connection") {
-          std::string vl = to_lower(v);
-          if (vl.find("close") != std::string::npos)
-            keep_alive = false;
-          else if (vl.find("keep-alive") != std::string::npos)
-            keep_alive = true;
+  bool send_camera_frame(int fd, bool native_bgra, bool keep_alive, const nav::CameraFrame &cam_frame,
+                         std::vector<uint8_t> &rgba_half) {
+    const uint8_t *raw_ptr = cam_frame.bgra.data();
+    size_t raw_len = cam_frame.bgra.size();
+    int w = cam_frame.width, h = cam_frame.height;
+    if (!native_bgra) {
+      int hw = (w + 1) / 2, hh = (h + 1) / 2;
+      rgba_half.resize(static_cast<size_t>(hw) * hh * 4);
+      for (int y = 0; y < hh; ++y) {
+        const uint8_t *src_row = cam_frame.bgra.data() + static_cast<size_t>(y * 2) * w * 4;
+        uint8_t *dst_row = rgba_half.data() + static_cast<size_t>(y) * hw * 4;
+        for (int x = 0; x < hw; ++x) {
+          const uint8_t *sp = src_row + static_cast<size_t>(x * 2) * 4;
+          uint8_t *dp = dst_row + static_cast<size_t>(x) * 4;
+          dp[0] = sp[2];
+          dp[1] = sp[1];
+          dp[2] = sp[0];
+          dp[3] = sp[3];
         }
       }
-
-      size_t body_start = hdr_end + 4;
-      if (content_len > 1024 * 1024) return;
-      while (buf.size() < body_start + content_len) {
-        ssize_t n = recv_some(tmp, sizeof(tmp));
-        if (n <= 0) return;
-        buf.append(tmp, static_cast<size_t>(n));
-      }
-      std::string body = buf.substr(body_start, content_len);
-      buf.erase(0, body_start + content_len);
-
-      std::string path = target;
-      std::string query;
-      auto qpos = target.find('?');
-      if (qpos != std::string::npos) {
-        path = target.substr(0, qpos);
-        query = target.substr(qpos + 1);
-      }
-
-      if (method == "GET") {
-        if (path == "/" || path == "/index.html") {
-          send_response(fd, 200, "OK", "text/html; charset=utf-8", html_.data(), html_.size(), "", keep_alive);
-        } else if (path == "/api/state") {
-          std::string js = cbs_.state_json();
-          send_response(fd, 200, "OK", "application/json", js.data(), js.size(), "", keep_alive);
-        } else if (path == "/api/map") {
-          auto [js, etag] = cbs_.map_json_and_etag();
-          std::string eh = "ETag: " + etag + "\r\n";
-          if (!if_none_match.empty() && if_none_match == etag) {
-            send_response(fd, 304, "Not Modified", "application/json", nullptr, 0, eh, keep_alive);
-          } else {
-            send_response(fd, 200, "OK", "application/json", js.data(), js.size(), eh, keep_alive);
-          }
-        } else if (path == "/api/camera.raw") {
-          uint64_t after = 0;
-          bool native_bgra = false;
-          size_t p0 = 0;
-          while (p0 <= query.size()) {
-            size_t amp = query.find('&', p0);
-            std::string_view part = (amp == std::string::npos) ? std::string_view(query).substr(p0)
-                                                               : std::string_view(query).substr(p0, amp - p0);
-            if (part.rfind("after=", 0) == 0) {
-              after = std::strtoull(std::string(part.substr(6)).c_str(), nullptr, 10);
-            } else if (part == "format=bgra") {
-              native_bgra = true;
-            }
-            if (amp == std::string::npos) break;
-            p0 = amp + 1;
-          }
-          if (cbs_.camera_frame(after, 150, cam_frame) && cam_frame.seq != after && cam_frame.width > 0 &&
-              cam_frame.height > 0 &&
-              cam_frame.bgra.size() >=
-                  static_cast<size_t>(cam_frame.width) * static_cast<size_t>(cam_frame.height) * 4) {
-            const uint8_t *raw_ptr = cam_frame.bgra.data();
-            size_t raw_len = cam_frame.bgra.size();
-            int w = cam_frame.width, h = cam_frame.height;
-            if (!native_bgra) {
-              int hw = (w + 1) / 2, hh = (h + 1) / 2;
-              rgba_half.resize(static_cast<size_t>(hw) * hh * 4);
-              for (int y = 0; y < hh; ++y) {
-                const uint8_t *src_row = cam_frame.bgra.data() + static_cast<size_t>(y * 2) * w * 4;
-                uint8_t *dst_row = rgba_half.data() + static_cast<size_t>(y) * hw * 4;
-                for (int x = 0; x < hw; ++x) {
-                  const uint8_t *sp = src_row + static_cast<size_t>(x * 2) * 4;
-                  uint8_t *dp = dst_row + static_cast<size_t>(x) * 4;
-                  dp[0] = sp[2];
-                  dp[1] = sp[1];
-                  dp[2] = sp[0];
-                  dp[3] = sp[3];
-                }
-              }
-              w = hw;
-              h = hh;
-              raw_ptr = rgba_half.data();
-              raw_len = rgba_half.size();
-            }
-            char extra[256];
-            std::snprintf(extra, sizeof(extra),
-                          "X-Seq: %llu\r\n"
-                          "X-Received-Ms: %lld\r\n"
-                          "X-Format: %s\r\n"
-                          "X-Width: %d\r\n"
-                          "X-Height: %d\r\n",
-                          static_cast<unsigned long long>(cam_frame.seq), static_cast<long long>(cam_frame.recv_ms),
-                          native_bgra ? "bgra8" : "rgba8", w, h);
-            send_response(fd, 200, "OK", "application/octet-stream", raw_ptr, raw_len, extra, keep_alive);
-          } else {
-            send_response(fd, 204, "No Content", "application/octet-stream", nullptr, 0, "", keep_alive);
-          }
-        } else {
-          send_response(fd, 404, "Not Found", "text/plain", "not found", 9, "", keep_alive);
-        }
-      } else if (method == "POST") {
-        if (path != "/api/command") {
-          send_response(fd, 404, "Not Found", "text/plain", "not found", 9, "", keep_alive);
-        } else {
-          try {
-            json::Value cmd = json::parse(body);
-            std::string ack = cbs_.submit_command(cmd);
-            send_response(fd, 200, "OK", "application/json", ack.data(), ack.size(), "", keep_alive);
-          } catch (const std::exception &ex) {
-            std::string err = "{\"ok\":false,\"error\":";
-            json::append_escaped(err, ex.what());
-            err += "}";
-            send_response(fd, 400, "Bad Request", "application/json", err.data(), err.size(), "", keep_alive);
-          }
-        }
-      } else {
-        send_response(fd, 405, "Method Not Allowed", "text/plain", "method not allowed", 18, "", keep_alive);
-      }
-
-      if (!keep_alive) break;
+      w = hw;
+      h = hh;
+      raw_ptr = rgba_half.data();
+      raw_len = rgba_half.size();
     }
+    char extra[256];
+    std::snprintf(extra, sizeof(extra),
+                  "X-Seq: %llu\r\n"
+                  "X-Received-Ms: %lld\r\n"
+                  "X-Format: %s\r\n"
+                  "X-Width: %d\r\n"
+                  "X-Height: %d\r\n",
+                  static_cast<unsigned long long>(cam_frame.seq), static_cast<long long>(cam_frame.recv_ms),
+                  native_bgra ? "bgra8" : "rgba8", w, h);
+    return send_response(fd, 200, "OK", "application/octet-stream", raw_ptr, raw_len, extra, keep_alive);
   }
 
-  void accept_loop() {
+  static bool valid_camera_frame(const nav::CameraFrame &f, uint64_t after) {
+    return f.seq != after && f.width > 0 && f.height > 0 &&
+           f.bgra.size() >= static_cast<size_t>(f.width) * static_cast<size_t>(f.height) * 4;
+  }
+
+  // Returns true if a full request was consumed (caller may loop for pipelined requests).
+  bool process_one_request(Client &c, nav::CameraFrame &cam_frame, std::vector<uint8_t> &rgba_half) {
+    size_t hdr_end = c.buf.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) return false;
+
+    std::string_view req_hdr(c.buf.data(), hdr_end);
+    size_t line_end = req_hdr.find("\r\n");
+    std::string_view req_line = req_hdr.substr(0, line_end);
+    size_t sp1 = req_line.find(' ');
+    size_t sp2 = (sp1 != std::string_view::npos) ? req_line.find(' ', sp1 + 1) : std::string_view::npos;
+    if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) {
+      c.closed = true;
+      return false;
+    }
+    std::string method(req_line.substr(0, sp1));
+    std::string target(req_line.substr(sp1 + 1, sp2 - sp1 - 1));
+    std::string version(req_line.substr(sp2 + 1));
+
+    size_t content_len = 0;
+    std::string if_none_match;
+    bool keep_alive = (version != "HTTP/1.0");
+    size_t cur = (line_end == std::string_view::npos) ? req_hdr.size() : (line_end + 2);
+    while (cur < req_hdr.size()) {
+      size_t nxt = req_hdr.find("\r\n", cur);
+      std::string_view hline = (nxt == std::string_view::npos) ? req_hdr.substr(cur) : req_hdr.substr(cur, nxt - cur);
+      cur = (nxt == std::string_view::npos) ? req_hdr.size() : (nxt + 2);
+      size_t col = hline.find(':');
+      if (col == std::string_view::npos) continue;
+      std::string k = to_lower(hline.substr(0, col));
+      std::string_view v = hline.substr(col + 1);
+      while (!v.empty() && (v.front() == ' ' || v.front() == '\t'))
+        v.remove_prefix(1);
+      if (k == "content-length") {
+        while (!v.empty() && (v.back() == ' ' || v.back() == '\t'))
+          v.remove_suffix(1);
+        if (v.empty()) {
+          c.closed = true;
+          return false;
+        }
+        size_t parsed = 0;
+        for (char ch : v) {
+          if (ch < '0' || ch > '9' || parsed > 1024 * 1024) {
+            c.closed = true;
+            return false;
+          }
+          parsed = parsed * 10 + static_cast<size_t>(ch - '0');
+        }
+        content_len = parsed;
+      } else if (k == "if-none-match") {
+        if_none_match = std::string(v);
+      } else if (k == "connection") {
+        std::string vl = to_lower(v);
+        if (vl.find("close") != std::string::npos)
+          keep_alive = false;
+        else if (vl.find("keep-alive") != std::string::npos)
+          keep_alive = true;
+      }
+    }
+
+    size_t body_start = hdr_end + 4;
+    if (content_len > 1024 * 1024) {
+      c.closed = true;
+      return false;
+    }
+    if (c.buf.size() < body_start + content_len) return false;
+
+    std::string body = c.buf.substr(body_start, content_len);
+    c.buf.erase(0, body_start + content_len);
+
+    std::string path = target;
+    std::string query;
+    if (auto qpos = target.find('?'); qpos != std::string::npos) {
+      path = target.substr(0, qpos);
+      query = target.substr(qpos + 1);
+    }
+
+    bool sent_ok = true;
+    if (method == "GET") {
+      if (path == "/" || path == "/index.html") {
+        sent_ok = send_response(c.fd, 200, "OK", "text/html; charset=utf-8", html_.data(), html_.size(), "", keep_alive);
+      } else if (path == "/api/state") {
+        std::string js = cbs_.state_json();
+        sent_ok = send_response(c.fd, 200, "OK", "application/json", js.data(), js.size(), "", keep_alive);
+      } else if (path == "/api/map") {
+        auto [js, etag] = cbs_.map_json_and_etag();
+        std::string eh = "ETag: " + etag + "\r\n";
+        if (!if_none_match.empty() && if_none_match == etag) {
+          sent_ok = send_response(c.fd, 304, "Not Modified", "application/json", nullptr, 0, eh, keep_alive);
+        } else {
+          sent_ok = send_response(c.fd, 200, "OK", "application/json", js.data(), js.size(), eh, keep_alive);
+        }
+      } else if (path == "/api/camera.raw") {
+        uint64_t after = 0;
+        bool native_bgra = false;
+        size_t p0 = 0;
+        while (p0 <= query.size()) {
+          size_t amp = query.find('&', p0);
+          std::string_view part = (amp == std::string::npos) ? std::string_view(query).substr(p0)
+                                                             : std::string_view(query).substr(p0, amp - p0);
+          if (part.rfind("after=", 0) == 0) {
+            after = std::strtoull(std::string(part.substr(6)).c_str(), nullptr, 10);
+          } else if (part == "format=bgra") {
+            native_bgra = true;
+          }
+          if (amp == std::string::npos) break;
+          p0 = amp + 1;
+        }
+        if (cbs_.camera_frame(after, 0, cam_frame) && valid_camera_frame(cam_frame, after)) {
+          sent_ok = send_camera_frame(c.fd, native_bgra, keep_alive, cam_frame, rgba_half);
+        } else {
+          c.waiting_cam = true;
+          c.cam_after = after;
+          c.cam_native_bgra = native_bgra;
+          c.cam_keep_alive = keep_alive;
+          c.cam_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+          return true;
+        }
+      } else {
+        sent_ok = send_response(c.fd, 404, "Not Found", "text/plain", "not found", 9, "", keep_alive);
+      }
+    } else if (method == "POST") {
+      if (path != "/api/command") {
+        sent_ok = send_response(c.fd, 404, "Not Found", "text/plain", "not found", 9, "", keep_alive);
+      } else {
+        try {
+          json::Value cmd = json::parse(body);
+          std::string ack = cbs_.submit_command(cmd);
+          sent_ok = send_response(c.fd, 200, "OK", "application/json", ack.data(), ack.size(), "", keep_alive);
+        } catch (const std::exception &ex) {
+          std::string err = "{\"ok\":false,\"error\":";
+          json::append_escaped(err, ex.what());
+          err += "}";
+          sent_ok = send_response(c.fd, 400, "Bad Request", "application/json", err.data(), err.size(), "", keep_alive);
+        }
+      }
+    } else {
+      sent_ok = send_response(c.fd, 405, "Method Not Allowed", "text/plain", "method not allowed", 18, "", keep_alive);
+    }
+
+    if (!sent_ok || !keep_alive) c.closed = true;
+    return true;
+  }
+
+  void serve_loop() {
+    constexpr size_t kMaxClients = 32;
+    std::vector<Client> clients;
+    std::vector<struct pollfd> pfds;
+    nav::CameraFrame cam_frame;
+    std::vector<uint8_t> rgba_half;
+    char tmp[4096];
+
     while (!stop_.load(std::memory_order_acquire)) {
       int lfd = listen_fd_.load();
       if (lfd < 0) break;
-      struct pollfd pfd{lfd, POLLIN, 0};
-      int r = ::poll(&pfd, 1, 100);
-      if (r <= 0) continue;
-      int cfd = ::accept(lfd, nullptr, nullptr);
-      if (cfd < 0) continue;
-      {
-        std::lock_guard<std::mutex> lk(clients_mu_);
-        if (stop_.load(std::memory_order_acquire)) {
-          ::close(cfd);
-          break;
-        }
-        active_fds_.push_back(cfd);
-        ++active_clients_;
+
+      pfds.clear();
+      pfds.push_back({lfd, POLLIN, 0});
+      bool any_cam_wait = false;
+      for (const auto &c : clients) {
+        pfds.push_back({c.fd, POLLIN, 0});
+        if (c.waiting_cam) any_cam_wait = true;
       }
-      std::thread(&GcsServer::handle_client, this, cfd).detach();
+
+      int pr = ::poll(pfds.data(), pfds.size(), any_cam_wait ? 15 : 50);
+      if (pr < 0 && errno != EINTR) break;
+
+      if (pr > 0 && (pfds[0].revents & POLLIN)) {
+        for (;;) {
+          int cfd = ::accept(lfd, nullptr, nullptr);
+          if (cfd < 0) break;
+          if (clients.size() >= kMaxClients) {
+            ::close(cfd);
+            continue;
+          }
+          int one = 1;
+          ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+          int fl = ::fcntl(cfd, F_GETFL, 0);
+          if (fl >= 0) ::fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+          Client c;
+          c.fd = cfd;
+          c.buf.reserve(4096);
+          clients.push_back(std::move(c));
+        }
+      }
+
+      const size_t n_polled = pfds.size() - 1;
+      for (size_t i = 0; i < n_polled; ++i) {
+        auto &c = clients[i];
+        short rev = pfds[i + 1].revents;
+        if (rev & POLLIN) {
+          for (;;) {
+            ssize_t n = ::recv(c.fd, tmp, sizeof(tmp), 0);
+            if (n > 0) {
+              c.buf.append(tmp, static_cast<size_t>(n));
+              if (c.buf.size() > 65536 + 1024 * 1024) {
+                c.closed = true;
+                break;
+              }
+            } else if (n == 0) {
+              c.closed = true;
+              break;
+            } else {
+              if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+              c.closed = true;
+              break;
+            }
+          }
+        } else if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+          c.closed = true;
+        }
+        while (!c.closed && !c.waiting_cam && process_one_request(c, cam_frame, rgba_half)) {
+        }
+      }
+
+      auto now = std::chrono::steady_clock::now();
+      for (auto &c : clients) {
+        if (c.closed || !c.waiting_cam) continue;
+        if (cbs_.camera_frame(c.cam_after, 0, cam_frame) && valid_camera_frame(cam_frame, c.cam_after)) {
+          bool ok = send_camera_frame(c.fd, c.cam_native_bgra, c.cam_keep_alive, cam_frame, rgba_half);
+          c.waiting_cam = false;
+          if (!ok || !c.cam_keep_alive) c.closed = true;
+        } else if (now >= c.cam_deadline) {
+          bool ok = send_response(c.fd, 204, "No Content", "application/octet-stream", nullptr, 0, "", c.cam_keep_alive);
+          c.waiting_cam = false;
+          if (!ok || !c.cam_keep_alive) c.closed = true;
+        }
+      }
+
+      size_t out_idx = 0;
+      for (size_t i = 0; i < clients.size(); ++i) {
+        if (clients[i].closed) {
+          ::close(clients[i].fd);
+        } else {
+          if (out_idx != i) clients[out_idx] = std::move(clients[i]);
+          ++out_idx;
+        }
+      }
+      clients.resize(out_idx);
     }
+
+    for (auto &c : clients)
+      ::close(c.fd);
   }
 
   std::string html_;
   GcsCallbacks cbs_;
   std::atomic<int> listen_fd_{-1};
   std::atomic<bool> stop_{false};
-  std::mutex clients_mu_;
-  std::condition_variable clients_cv_;
-  std::vector<int> active_fds_;
-  int active_clients_ = 0;
-  std::thread accept_thread_;
+  std::thread serve_thread_;
 };
 
 }  // namespace ironlark::gcs
