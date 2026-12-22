@@ -30,15 +30,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <optional>
 #include <random>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 
-#include "../mini_json.hpp"
+#include "../../autonomy/json_mini.hpp"
 #include "../../sensing/shm_bus.hpp"
 
 namespace fs = std::filesystem;
@@ -158,11 +156,11 @@ struct WbOps {
 };
 #endif
 
-void axis_angle_to_quat(const mini_json::Value &rot, double q[4]) {
-  double x = rot[0].as_double(0.0);
-  double y = rot[1].as_double(0.0);
-  double z = rot[2].as_double(1.0);
-  double a = rot[3].as_double(0.0);
+void axis_angle_to_quat(const ironlark::json::Value &rot, double q[4]) {
+  double x = rot[0].num_or(0.0);
+  double y = rot[1].num_or(0.0);
+  double z = rot[2].num_or(1.0);
+  double a = rot[3].num_or(0.0);
   double norm = std::sqrt(x * x + y * y + z * z);
   if (norm == 0.0) norm = 1.0;
   double s = std::sin(a * 0.5) / norm;
@@ -174,7 +172,7 @@ void axis_angle_to_quat(const mini_json::Value &rot, double q[4]) {
 
 class ShmSensorStream {
 public:
-  ShmSensorStream(const WbOps &wb, int step_ms, WbDeviceTag truth_gps, WbDeviceTag truth_att)
+  __attribute__((cold)) ShmSensorStream(const WbOps &wb, int step_ms, WbDeviceTag truth_gps, WbDeviceTag truth_att)
       : wb_(wb), step_ms_(step_ms), gps_(truth_gps), truth_att_(truth_att) {
     const char *run_env = std::getenv("IRONLARK_RUN_DIR");
     if (!run_env || !*run_env) throw std::runtime_error("IRONLARK_RUN_DIR is not set");
@@ -189,12 +187,19 @@ public:
     }
 
     fs::path cfg_path = wb_.resolve_project_root() / "config/sensors.json";
-    std::ifstream cf(cfg_path, std::ios::binary);
+    FILE *cf = std::fopen(cfg_path.c_str(), "rb");
     if (!cf) throw std::runtime_error("Cannot open " + cfg_path.string());
-    std::ostringstream ss;
-    ss << cf.rdbuf();
-    std::string raw_json = ss.str();
-    mini_json::Value cfg = mini_json::parse(raw_json);
+    std::string raw_json;
+    if (std::fseek(cf, 0, SEEK_END) == 0) {
+      long sz = std::ftell(cf);
+      if (sz > 0) {
+        std::rewind(cf);
+        raw_json.resize(static_cast<size_t>(sz));
+        raw_json.resize(std::fread(raw_json.data(), 1, raw_json.size(), cf));
+      }
+    }
+    std::fclose(cf);
+    ironlark::json::Value cfg = ironlark::json::parse(raw_json);
 
     auto period_of = [&](double rate_hz) -> int {
       int ms = static_cast<int>(std::llround(1000.0 / rate_hz));
@@ -207,12 +212,12 @@ public:
     const auto &lidar = cfg["lidar"];
     const auto &camera = cfg["camera"];
 
-    rng_.seed(static_cast<uint64_t>(imu["seed"].as_i64(0)));
-    accel_noise_ = imu["accelerometer_noise"].as_double(0.03);
-    gyro_noise_ = imu["gyro_noise"].as_double(0.002);
-    imu_period_ = period_of(imu["rate_hz"].as_double(250.0));
+    rng_.seed(static_cast<uint64_t>(imu["seed"].i64_or(0)));
+    accel_noise_ = imu["accelerometer_noise"].num_or(0.03);
+    gyro_noise_ = imu["gyro_noise"].num_or(0.002);
+    imu_period_ = period_of(imu["rate_hz"].num_or(250.0));
 
-    std::string imu_name = imu["name"].as_string();
+    std::string imu_name = imu["name"].str_or();
     imu_accel_ = wb_.get_device((imu_name + " accelerometer").c_str());
     imu_gyro_ = wb_.get_device((imu_name + " gyro").c_str());
     imu_att_ = wb_.get_device((imu_name + " inertial unit").c_str());
@@ -220,16 +225,16 @@ public:
     wb_.gyro_enable(imu_gyro_, imu_period_);
     wb_.imu_enable(imu_att_, imu_period_);
 
-    lidar_period_ = period_of(lidar["rate_hz"].as_double(10.0));
-    lidar_layers_ = lidar["layers"].as_int(32);
-    lidar_ = wb_.get_device(lidar["name"].as_string().c_str());
+    lidar_period_ = period_of(lidar["rate_hz"].num_or(10.0));
+    lidar_layers_ = lidar["layers"].int_or(32);
+    lidar_ = wb_.get_device(lidar["name"].str_or().c_str());
     wb_.lidar_enable(lidar_, lidar_period_);
     wb_.lidar_enable_pc(lidar_);
     lidar_horiz_res_ = wb_.lidar_horiz_res(lidar_);
 
     camera_enabled_ = !(std::getenv("IRONLARK_NO_RGB") && std::getenv("IRONLARK_NO_RGB")[0] == '1');
-    camera_period_ = period_of(camera["rate_hz"].as_double(20.0));
-    camera_ = wb_.get_device(camera["name"].as_string().c_str());
+    camera_period_ = period_of(camera["rate_hz"].num_or(20.0));
+    camera_ = wb_.get_device(camera["name"].str_or().c_str());
     if (camera_enabled_) {
       wb_.camera_enable(camera_, camera_period_);
     }
@@ -238,9 +243,9 @@ public:
 
     ironlark::ShmStaticMeta meta{};
     for (int i = 0; i < 3; ++i) {
-      meta.imu_t[i] = imu["translation"][i].as_double(0.0);
-      meta.lidar_t[i] = lidar["translation"][i].as_double(0.0);
-      meta.cam_t[i] = camera["translation"][i].as_double(0.0);
+      meta.imu_t[i] = imu["translation"][i].num_or(0.0);
+      meta.lidar_t[i] = lidar["translation"][i].num_or(0.0);
+      meta.cam_t[i] = camera["translation"][i].num_or(0.0);
     }
     axis_angle_to_quat(imu["rotation"], meta.imu_q);
     axis_angle_to_quat(lidar["rotation"], meta.lidar_q);
@@ -252,13 +257,13 @@ public:
 
     meta.imu_acc_noise = accel_noise_;
     meta.imu_gyro_noise = gyro_noise_;
-    meta.imu_rate_hz = imu["rate_hz"].as_double(250.0);
-    meta.lidar_noise = lidar["noise"].as_double(0.02);
-    meta.lidar_rate_hz = lidar["rate_hz"].as_double(10.0);
+    meta.imu_rate_hz = imu["rate_hz"].num_or(250.0);
+    meta.lidar_noise = lidar["noise"].num_or(0.02);
+    meta.lidar_rate_hz = lidar["rate_hz"].num_or(10.0);
     meta.lidar_layers = lidar_layers_;
     meta.lidar_horiz_res = lidar_horiz_res_;
-    meta.cam_fov = camera["field_of_view"].as_double(1.570796);
-    meta.cam_rate_hz = camera["rate_hz"].as_double(20.0);
+    meta.cam_fov = camera["field_of_view"].num_or(1.570796);
+    meta.cam_rate_hz = camera["rate_hz"].num_or(20.0);
     meta.cam_width = cam_width_;
     meta.cam_height = cam_height_;
     meta.step_ms = step_ms_;
@@ -398,29 +403,45 @@ private:
     write_account();
   }
 
-  void write_account() {
-    std::string tmp_path = (run_dir_ / "sensing.json.tmp").string();
-    std::string final_path = (run_dir_ / "sensing.json").string();
-    std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+  __attribute__((cold)) void write_account() noexcept {
+    char tmp_path[4096], final_path[4096];
+    const char *dir = run_dir_.c_str();
+    std::snprintf(tmp_path, sizeof(tmp_path), "%s/sensing.json.tmp", dir);
+    std::snprintf(final_path, sizeof(final_path), "%s/sensing.json", dir);
+    FILE *f = std::fopen(tmp_path, "wb");
     if (!f) return;
-    f << "{\n"
-      << "  \"queued\": " << queued_ << ",\n"
-      << "  \"sent\": " << sent_ << ",\n"
-      << "  \"acknowledged\": ";
+    std::fprintf(f, "{\n  \"queued\": %llu,\n  \"sent\": %llu,\n  \"acknowledged\": ",
+                 static_cast<unsigned long long>(queued_), static_cast<unsigned long long>(sent_));
     if (acknowledged_)
-      f << *acknowledged_;
+      std::fprintf(f, "%llu", static_cast<unsigned long long>(*acknowledged_));
     else
-      f << "null";
-    f << ",\n"
-      << "  \"dropped\": " << dropped_ << ",\n"
-      << "  \"failure\": ";
-    if (failure_)
-      f << mini_json::escape_string(*failure_);
-    else
-      f << "null";
-    f << "\n}\n";
-    f.close();
-    std::rename(tmp_path.c_str(), final_path.c_str());
+      std::fputs("null", f);
+    std::fprintf(f, ",\n  \"dropped\": %llu,\n  \"failure\": ", static_cast<unsigned long long>(dropped_));
+    if (failure_) {
+      std::fputc('"', f);
+      for (unsigned char c : *failure_) {
+        if (c == '"' || c == '\\') {
+          std::fputc('\\', f);
+          std::fputc(c, f);
+        } else if (c == '\n') {
+          std::fputs("\\n", f);
+        } else if (c == '\r') {
+          std::fputs("\\r", f);
+        } else if (c == '\t') {
+          std::fputs("\\t", f);
+        } else if (c < 0x20) {
+          std::fprintf(f, "\\u%04x", c);
+        } else {
+          std::fputc(c, f);
+        }
+      }
+      std::fputc('"', f);
+    } else {
+      std::fputs("null", f);
+    }
+    std::fputs("\n}\n", f);
+    std::fclose(f);
+    std::rename(tmp_path, final_path);
   }
 
   WbOps wb_;

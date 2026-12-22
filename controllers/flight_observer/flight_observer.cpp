@@ -16,12 +16,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #ifdef IRONLARK_INPROC_PLUGIN
@@ -46,7 +45,8 @@ enum WbSimulationMode {
 #include <webots/supervisor.h>
 #endif
 
-#include "../mini_json.hpp"
+#include "../../autonomy/json_mini.hpp"
+#include "../../sensing/mavlink_crc.hpp"
 
 #ifdef IRONLARK_INPROC_PLUGIN
 namespace {
@@ -422,7 +422,7 @@ void export_collision_geometry_json(const std::set<std::string> &skip_defs, std:
       const double *sz = wb_supervisor_field_get_sf_vec3f(sf);
       emit_prefix();
       prims += "{\"type\":\"box\",\"name\":";
-      prims += mini_json::escape_string(owner);
+      ironlark::json::append_escaped(prims, owner);
       prims += ",\"t\":";
       append_vec3(prims, T.t);
       prims += ",\"R\":";
@@ -436,7 +436,7 @@ void export_collision_geometry_json(const std::set<std::string> &skip_defs, std:
       if (kind == "Capsule") h += 2.0 * r;
       emit_prefix();
       prims += "{\"type\":\"cyl\",\"name\":";
-      prims += mini_json::escape_string(owner);
+      ironlark::json::append_escaped(prims, owner);
       prims += ",\"t\":";
       append_vec3(prims, T.t);
       prims += ",\"R\":";
@@ -450,7 +450,7 @@ void export_collision_geometry_json(const std::set<std::string> &skip_defs, std:
       double r = wb_supervisor_field_get_sf_float(get_node_field(node, "radius"));
       emit_prefix();
       prims += "{\"type\":\"sphere\",\"name\":";
-      prims += mini_json::escape_string(owner);
+      ironlark::json::append_escaped(prims, owner);
       prims += ",\"t\":";
       append_vec3(prims, T.t);
       prims += ",\"radius\":";
@@ -511,7 +511,7 @@ void export_collision_geometry_json(const std::set<std::string> &skip_defs, std:
   for (const auto &[k, v] : skipped) {
     if (!first_skip) out.push_back(',');
     first_skip = false;
-    out += mini_json::escape_string(k);
+    ironlark::json::append_escaped(out, k);
     out.push_back(':');
     out += std::to_string(v);
   }
@@ -693,12 +693,13 @@ public:
 
 private:
   bool read_i64(int64_t &out) const {
-    std::ifstream f(path_);
+    FILE *f = std::fopen(path_.c_str(), "rb");
     if (!f) return false;
     long long v = 0;
-    if (!(f >> v)) return false;
-    out = v;
-    return true;
+    bool ok = (std::fscanf(f, "%lld", &v) == 1);
+    std::fclose(f);
+    if (ok) out = v;
+    return ok;
   }
   std::string path_;
 };
@@ -783,6 +784,7 @@ public:
       dx_ = wb_supervisor_field_get_sf_float(wb_supervisor_node_get_field(grid, "xSpacing"));
       dy_ = wb_supervisor_field_get_sf_float(wb_supervisor_node_get_field(grid, "ySpacing"));
       field_ = wb_supervisor_node_get_field(grid, "height");
+      if (nx_ > 0 && ny_ > 0) cache_.assign(static_cast<size_t>(nx_) * ny_, std::numeric_limits<double>::quiet_NaN());
     }
   }
 
@@ -805,18 +807,14 @@ public:
 
 private:
   double height(int idx) {
-    auto it = cache_.find(idx);
-    if (it == cache_.end()) {
-      double h = wb_supervisor_field_get_mf_float(field_, idx);
-      cache_.emplace(idx, h);
-      return h;
-    }
-    return it->second;
+    double &slot = cache_[static_cast<size_t>(idx)];
+    if (std::isnan(slot)) slot = wb_supervisor_field_get_mf_float(field_, idx);
+    return slot;
   }
   double x0_ = 0.0, y0_ = 0.0, dx_ = 1.0, dy_ = 1.0;
   int nx_ = 0, ny_ = 0;
   WbFieldRef field_ = nullptr;
-  std::unordered_map<int, double> cache_;
+  std::vector<double> cache_;
 };
 
 std::array<double, 3> spherical(const Vec3 &eye, const Vec3 &centre) {
@@ -1137,21 +1135,21 @@ private:
   bool returning_ = false;
 };
 
-std::vector<Box3> parse_boxes(const mini_json::Value &meta, const char *list_key, const char *single_key) {
+std::vector<Box3> parse_boxes(const ironlark::json::Value &meta, const char *list_key, const char *single_key) {
   std::vector<Box3> out;
-  auto push_one = [&](const mini_json::Value &b) {
-    if (!b.is_object()) return;
+  auto push_one = [&](const ironlark::json::Value &b) {
+    if (!b.is_obj()) return;
     const auto &x = b["x"];
     const auto &y = b["y"];
     const auto &z = b["z"];
     if (x.size() >= 2 && y.size() >= 2 && z.size() >= 2)
       out.push_back(
-          {x[0].as_double(), x[1].as_double(), y[0].as_double(), y[1].as_double(), z[0].as_double(), z[1].as_double()});
+          {x[0].num_or(), x[1].num_or(), y[0].num_or(), y[1].num_or(), z[0].num_or(), z[1].num_or()});
   };
-  if (meta.contains(list_key) && meta[list_key].is_array() && meta[list_key].size() > 0) {
+  if (meta.has(list_key) && meta[list_key].is_arr() && meta[list_key].size() > 0) {
     for (size_t i = 0; i < meta[list_key].size(); ++i)
       push_one(meta[list_key][i]);
-  } else if (meta.contains(single_key)) {
+  } else if (meta.has(single_key)) {
     push_one(meta[single_key]);
   }
   return out;
@@ -1160,8 +1158,8 @@ std::vector<Box3> parse_boxes(const mini_json::Value &meta, const char *list_key
 std::string read_flight_state(const std::string &path) {
   if (::access(path.c_str(), F_OK) != 0) return {};
   try {
-    mini_json::Value v = mini_json::parse_file(path);
-    return v["state"].as_string();
+    ironlark::json::Value v = ironlark::json::parse_file(path);
+    return v["state"].str_or();
   } catch (...) {
     return {};
   }
@@ -1169,9 +1167,9 @@ std::string read_flight_state(const std::string &path) {
 
 void write_atomic_file(const fs::path &path, const std::string &content) {
   std::string tmp = path.string() + ".tmp";
-  {
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    f.write(content.data(), static_cast<std::streamsize>(content.size()));
+  if (FILE *f = std::fopen(tmp.c_str(), "wb")) {
+    if (!content.empty()) std::fwrite(content.data(), 1, content.size(), f);
+    std::fclose(f);
   }
   std::rename(tmp.c_str(), path.c_str());
 }
@@ -1244,13 +1242,6 @@ private:
     }
   }
 
-  static uint16_t crc_accumulate(uint8_t b, uint16_t crc) {
-    uint8_t tmp = b ^ static_cast<uint8_t>(crc & 0xFF);
-    tmp ^= static_cast<uint8_t>(tmp << 4);
-    return static_cast<uint16_t>((crc >> 8) ^ (static_cast<uint16_t>(tmp) << 8) ^ (static_cast<uint16_t>(tmp) << 3) ^
-                                 (tmp >> 4));
-  }
-
   bool send_param_set(const char *name, float val) {
     uint8_t pkt[31]{};
     pkt[0] = 0xFE;
@@ -1264,10 +1255,7 @@ private:
     pkt[11] = 1;  // target_component
     std::strncpy(reinterpret_cast<char *>(pkt + 12), name, 16);
     pkt[28] = 2;  // MAV_PARAM_TYPE_INT8
-    uint16_t crc = 0xFFFF;
-    for (int i = 1; i < 29; ++i)
-      crc = crc_accumulate(pkt[i], crc);
-    crc = crc_accumulate(168, crc);
+    uint16_t crc = ironlark::mavlink_crc16_x25(pkt + 1, 28, 168);
     pkt[29] = static_cast<uint8_t>(crc & 0xFF);
     pkt[30] = static_cast<uint8_t>((crc >> 8) & 0xFF);
     ssize_t w = ::send(fd_, pkt, sizeof(pkt), MSG_NOSIGNAL);
@@ -1313,8 +1301,8 @@ public:
 
     fs::path sim_meta_path = run_ / "sim-meta.json";
     if (fs::is_regular_file(sim_meta_path)) {
-      mini_json::Value meta = mini_json::parse_file(sim_meta_path.string());
-      if (meta.is_object() && meta.size() > 0) {
+      ironlark::json::Value meta = ironlark::json::parse_file(sim_meta_path.string());
+      if (meta.is_obj() && meta.size() > 0) {
         has_sim_meta_ = true;
         gps_denied_boxes_ = parse_boxes(meta, "gps_denied_boxes", "gps_denied_box");
         interior_boxes_ = parse_boxes(meta, "interior_boxes", "interior_box");
@@ -1339,9 +1327,7 @@ public:
       wb_supervisor_node_enable_contact_points_tracking(drone_, 100, true);
     }
 
-    {
-      std::ofstream f(run_ / "world-ready");
-    }
+    if (FILE *f = std::fopen((run_ / "world-ready").c_str(), "wb")) std::fclose(f);
 
     WbNodeRef root = wb_supervisor_node_get_root();
     WbFieldRef root_ch = wb_supervisor_node_get_field(root, "children");
@@ -1355,8 +1341,7 @@ public:
       }
     }
     fps_field_ = world_info ? wb_supervisor_node_get_field(world_info, "FPS") : nullptr;
-    world_fps_ = fps_field_ ? wb_supervisor_field_get_sf_float(fps_field_) : 60.0;
-    frame_fps_ = world_fps_;
+    frame_fps_ = fps_field_ ? wb_supervisor_field_get_sf_float(fps_field_) : 60.0;
 
     pacer_ = std::make_unique<RealTimePacer>(active_step_ms_ / 1000.0);
     scans_ = std::make_unique<ScanPacer>((run_ / "lidar-progress").string());
@@ -1526,7 +1511,6 @@ private:
   bool no_pacing_ = false;
   int active_step_ms_ = 10;
   int cur_step_ms_ = 10;
-  double world_fps_ = 60.0;
   double frame_fps_ = 60.0;
   std::vector<Box3> gps_denied_boxes_;
   std::vector<Box3> interior_boxes_;
