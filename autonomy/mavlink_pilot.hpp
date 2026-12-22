@@ -1129,9 +1129,12 @@ private:
       MavMsg m;
       int r = conn_.recv_msg(m, 50);
       if (r < 0) {
-        if (closing_.load(std::memory_order_acquire)) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        continue;
+        if (!closing_.load(std::memory_order_acquire)) {
+          std::fprintf(stderr, "MavlinkPilot: TCP connection closed or lost\n");
+          conn_.close_sock();
+          msg_cond_.notify_all();
+        }
+        break;
       }
       if (r == 0) continue;
       batch.clear();
