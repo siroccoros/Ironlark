@@ -18,12 +18,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
+from tools.build_sitl import COMMIT  # noqa: E402
 from worlds import generate, textures  # noqa: E402
 
 CACHE = ROOT / ".cache"
 ARDUPILOT_DIR = CACHE / "ardupilot"
 ARDUCOPTER = ARDUPILOT_DIR / "arducopter"
-COMMIT = "dbe792162d06cab66c3475fd5556bf7a120f119e"
 WEBOTS_REPO = "https://github.com/siroccoros/ironlark-webots.git"
 WEBOTS_BRANCH = "main"
 
@@ -135,7 +135,7 @@ def doctor(overview=True, need_sensing=False):
     ready = all(checks.values())
     if overview:
         print(f"{'OK     ' if native_autonomy_ready() else 'MISSING'} Native SHM autonomy/recording binaries")
-        print(f"{'OK     ' if is_ironlark_webots(home) else 'OK     '} Webots backend: {home}")
+        print(f"OK      Webots backend: {home} ({'ironlark-webots' if is_ironlark_webots(home) else 'stock'})")
         print(f"{'OK     ' if os.environ.get('DISPLAY') else 'MISSING'} Graphical/GPU-offscreen: X11/XWayland DISPLAY")
     if not ready:
         raise RuntimeError("Complete setup first with ./ironlark setup.")
@@ -233,9 +233,9 @@ def sensing_losses(report):
     if report["sent"] < report["queued"]:
         losses.append(f"{report['queued'] - report['sent']} queued messages never sent")
     if report["acknowledged"] is not None and report["acknowledged"] != report["sent"]:
-        losses.append(f"the ROS bridge read {report['acknowledged']} of {report['sent']} messages")
+        losses.append(f"the SHM bridge read {report['acknowledged']} of {report['sent']} messages")
     elif report["acknowledged"] is None and not report["failure"]:
-        losses.append("the ROS bridge never acknowledged the stream")
+        losses.append("the SHM bridge never acknowledged the stream")
     return losses
 
 
@@ -386,12 +386,15 @@ def flight(
 
         webots = sitl = recorder = mission = None
         py = str(venv_python())
-        with (run / "webots.log").open("w") as webots_log, (run / "sitl.log").open("w") as sitl_log:
+        with contextlib.ExitStack() as stack:
+            webots_log = stack.enter_context((run / "webots.log").open("w"))
+            sitl_log = stack.enter_context((run / "sitl.log").open("w"))
             try:
                 if record:
+                    bag_log = stack.enter_context((run / "bag.log").open("w"))
                     recorder = subprocess.Popen(
                         [str(ROOT / "tools/ilbag"), "record", shm_name, str(run / "bag")],
-                        stdout=(run / "bag.log").open("w"),
+                        stdout=bag_log,
                         stderr=subprocess.STDOUT,
                         start_new_session=True,
                     )
@@ -545,7 +548,7 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=("setup", "doctor", "run", "check", "replay", "check-recording", "check-replay", "gate")
+        "command", choices=("setup", "doctor", "run", "check", "replay", "check-recording", "check-replay")
     )
     parser.add_argument("run_dir", nargs="?", help="replay/check-recording/check-replay: a run folder (runs/...)")
     parser.add_argument(
