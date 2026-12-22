@@ -67,10 +67,5 @@
     "height": 480,
     "field_of_view": 1.570796,
     "near": 0.05
-  },
-  "stream": {
-    "host": "127.0.0.1",
-    "port": 5790,
-    "queue": 64
   }
 }

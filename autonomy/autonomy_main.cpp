@@ -278,7 +278,6 @@ std::vector<Vec3> exact_goal(const ironlark::traj::MapView &view, const std::vec
 // ============================================================================
 
 struct NavStats {
-  int cruise_plans = 0;
   int plans = 0;
   int replan_blocked = 0;
   int replan_shorter = 0;
@@ -839,8 +838,7 @@ public:
           double t_r = plan_start + latency();
           if (streamer_.at(t_r) == traj && t_r < traj->t_motion_end()) {
             double t_wall = ironlark::mav::monotonic_sec();
-            bool keep = (!src_changed) && ironlark::traj::cruise_clear(*traj, t_r, *view, lim);
-            auto cand = keep ? nullptr : ironlark::traj::retime(*traj, t_r, *view, lim, allow_unknown);
+            auto cand = ironlark::traj::retime(*traj, t_r, *view, lim, allow_unknown);
             note_plan_time(t_wall, plan_start);
             bool meaningful = (cand && (src_changed || cand->t_motion_end() < traj->t_motion_end() - 0.25));
             if (meaningful && streamer_.now() <= t_r - 0.02) {
@@ -1206,9 +1204,6 @@ public:
     out += "  },\n";
 
     out += "  \"nav\": {\n";
-    out += "    \"cruise_plans\": ";
-    ironlark::json::append_i64(out, nav_stats_.cruise_plans);
-    out += ",\n";
     out += "    \"plans\": ";
     ironlark::json::append_i64(out, nav_stats_.plans);
     out += ",\n";
@@ -1288,7 +1283,6 @@ private:
   ironlark::traj::Limits limits(std::optional<double> max_speed, double normal_speed = 3.6) const {
     constexpr double kDeg = ironlark::kernels::kPi / 180.0;
     ironlark::traj::Limits lim;
-    lim.has_nominal = false;
     if (pilot_.ekf_source() == 2) {
       lim.v_max = max_speed ? std::min(*max_speed, 2.5) : std::min(normal_speed, 2.5);
       lim.a_acc = 0.82;
@@ -1371,7 +1365,6 @@ private:
 
   void commit_plan(const std::shared_ptr<const ironlark::traj::Trajectory> &traj,
                    const std::shared_ptr<const ironlark::traj::Trajectory> &prefix = nullptr) {
-    if (traj->cruise_saved_s > 0.0) nav_stats_.cruise_plans += 1;
     const auto &first = prefix ? prefix : traj;
     if (queue_wait_s_.size() >= 20000) queue_wait_s_.pop_front();
     queue_wait_s_.push_back(std::max(0.0, first->t0 - streamer_.now()));

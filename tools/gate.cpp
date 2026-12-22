@@ -658,7 +658,7 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     std::atomic<int> lossy_ok{0}, lossy_bad{0};
 
     try {
-      ironlark::ShmWriter writer(shm_name, meta, 2);
+      ironlark::ShmWriter writer(shm_name, meta);
       auto reader_fn = [&](bool lossless, std::atomic<int> &good, std::atomic<int> &bad) {
         ironlark::ShmReader rdr;
         if (!rdr.attach(shm_name, lossless, 5000, &stop)) {

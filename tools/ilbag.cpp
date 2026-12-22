@@ -305,7 +305,7 @@ int cmd_play(const fs::path &bag_dir, const std::string &shm_name, int wait_read
   std::memcpy(meta.sensors_json, dec.sensors_json().data(), jlen);
   meta.sensors_json[jlen] = '\0';
 
-  ironlark::ShmWriter writer(shm_name, meta, wait_readers);
+  ironlark::ShmWriter writer(shm_name, meta);
   if (wait_readers > 0) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (writer.active_reader_count() < wait_readers && !g_stop.load(std::memory_order_acquire)) {
