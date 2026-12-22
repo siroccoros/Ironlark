@@ -24,7 +24,7 @@
 
 namespace ironlark {
 
-// Wire format matching sensing/protocol.py (little-endian, 20-byte header)
+// Wire frame format (little-endian, 20-byte header)
 constexpr uint8_t KIND_CLOCK = 1;
 constexpr uint8_t KIND_IMU = 2;
 constexpr uint8_t KIND_LIDAR = 3;
@@ -111,8 +111,7 @@ struct alignas(4096) ShmHeader {
   uint32_t version;
   uint32_t ring_bytes;
   int32_t writer_pid;
-  int32_t expected_readers;
-  uint32_t pad0_[10];
+  uint32_t pad0_[11];
 
   // Cache line 1: writer cursor + reader wakeup futex
   alignas(64) std::atomic<uint64_t> write_pos;
@@ -164,7 +163,7 @@ inline std::string normalize_shm_name(const std::string &name) {
 
 class ShmWriter {
 public:
-  ShmWriter(const std::string &name, const ShmStaticMeta &meta, int expected_readers = 1)
+  ShmWriter(const std::string &name, const ShmStaticMeta &meta)
       : name_(normalize_shm_name(name)) {
     ::shm_unlink(name_.c_str());
     fd_ = ::shm_open(name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
@@ -190,7 +189,6 @@ public:
     hdr_->version = kShmVersion;
     hdr_->ring_bytes = static_cast<uint32_t>(kShmRingBytes);
     hdr_->writer_pid = ::getpid();
-    hdr_->expected_readers = expected_readers;
     hdr_->meta = meta;
     hdr_->magic.store(kShmMagic, std::memory_order_release);
   }

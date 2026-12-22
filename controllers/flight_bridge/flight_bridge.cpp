@@ -268,7 +268,7 @@ public:
     std::memcpy(meta.sensors_json, raw_json.data(), jlen);
     meta.sensors_json[jlen] = '\0';
 
-    shm_ = std::make_unique<ironlark::ShmWriter>(shm_name, meta, wait_readers_);
+    shm_ = std::make_unique<ironlark::ShmWriter>(shm_name, meta);
     if (wait_readers_ == 0) {
       started_ = true;
     }

@@ -726,15 +726,10 @@ public:
     if (phase < 0) phase += n;
     if (has_requested_) {
       double took = now - requested_;
-      wall_ += took;
-      elapsed_ += step_s_;
       int i = (phase - 1 + n) % n;
       cost_[i] += 0.05 * (took - cost_[i]);
-      if (cost_[i] - median_ < kStall) {
-        if (took > quiet_ + 0.0025)
-          render_ += 0.05 * (took - quiet_ - render_);
-        else
-          quiet_ += 0.05 * (took - quiet_);
+      if (cost_[i] - median_ < kStall && took <= quiet_ + 0.0025) {
+        quiet_ += 0.05 * (took - quiet_);
       }
     }
     double ahead = origin_ + sim_time - now;
@@ -748,14 +743,11 @@ public:
     ahead -= lead;
     if (ahead > 0.00005)  // > 50 us: use absolute monotonic nanosleep
       sleep_until_mono(now + ahead);
-    double after = mono_now();
-    slept_ += after - now;
-    wall_ += after - now;
-    requested_ = after;
+    requested_ = mono_now();
     has_requested_ = true;
   }
 
-  double update(double target) {
+  void update() {
     std::vector<double> sorted = cost_;
     std::sort(sorted.begin(), sorted.end());
     median_ = sorted[sorted.size() / 2];
@@ -763,12 +755,6 @@ public:
     for (size_t i = 0; i < cost_.size(); ++i) {
       if (cost_[i] - median_ > kStall) stalls_.emplace_back(static_cast<int>(i), cost_[i] - median_);
     }
-    if (wall_ > 0.0) {
-      double spare = slept_ / wall_;
-      extra_ = std::max(0.0, extra_ + (spare < 0.1 ? 0.001 : (spare > 0.2 ? -0.001 : 0.0)));
-      wall_ = slept_ = elapsed_ = 0.0;
-    }
-    return target;
   }
 
 private:
@@ -779,11 +765,8 @@ private:
   double median_ = 0.0;
   std::vector<std::pair<int, double>> stalls_;
   double quiet_ = 0.0005;
-  double render_ = 0.007;
-  double extra_ = 0.0;
   bool has_requested_ = false;
   double requested_ = 0.0;
-  double wall_ = 0.0, slept_ = 0.0, elapsed_ = 0.0;
 };
 
 class Terrain {
@@ -1428,11 +1411,7 @@ public:
     }
 
     if (now_ms % 1000 == 0 && !fast_start_ && !no_pacing_ && movie_state_ != MovieRecording) {
-      double wanted = std::round(pacer_->update(world_fps_));
-      if (wanted != frame_fps_) {
-        frame_fps_ = wanted;
-        if (fps_field_) wb_supervisor_field_set_sf_float(fps_field_, frame_fps_);
-      }
+      pacer_->update();
     }
 
     if (now_ms % 100 == 0) {

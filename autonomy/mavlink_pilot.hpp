@@ -1200,9 +1200,6 @@ private:
         ekf_track_.emplace_back(t, wp);
         break;
       }
-      case 193:
-        ekf_flags_.store(msg.u.ekf.flags, std::memory_order_release);
-        break;
       case 253: {
         auto txt = msg.status_text_str();
         std::printf("  ArduPilot: %s\n", txt.c_str());
@@ -1257,7 +1254,6 @@ private:
   std::atomic<bool> armed_{false};
   std::atomic<int> custom_mode_{-1};
   std::atomic<int> gps_fix_{0};
-  std::atomic<int> ekf_flags_{0};
   std::atomic<int> ekf_source_{1};
   std::atomic<bool> gps_lost_seen_{false};
   std::atomic<int> vision_sent_{0};
