@@ -277,6 +277,8 @@ std::vector<Vec3> exact_goal(const ironlark::traj::MapView &view, const std::vec
 // MissionExecutive
 // ============================================================================
 
+enum class NavStatus { Reached, Failed, Preempted };
+
 struct NavStats {
   int plans = 0;
   int replan_blocked = 0;
@@ -567,10 +569,10 @@ public:
     pilot_.land_and_disarm([this] { this->tick(); });
   }
 
-  std::string fly_to_goal(const Vec3 &goal, bool allow_unknown = true, double tolerance = 0.85,
-                          double sim_timeout = 75.0, std::optional<double> max_speed = std::nullopt,
-                          bool abort_if_blocked = false, bool through = false, double normal_speed = 3.6,
-                          std::optional<double> max_handoff = std::nullopt, bool allow_relaxed = false) {
+  NavStatus fly_to_goal(const Vec3 &goal, bool allow_unknown = true, double tolerance = 0.85,
+                        double sim_timeout = 75.0, std::optional<double> max_speed = std::nullopt,
+                        bool abort_if_blocked = false, bool through = false, double normal_speed = 3.6,
+                        std::optional<double> max_handoff = std::nullopt, bool allow_relaxed = false) {
     set_active_goal(goal);
     std::shared_ptr<const ironlark::traj::Trajectory> traj;
     bool traj_relaxed = false;
@@ -591,7 +593,7 @@ public:
     uint64_t seen_scan_tick = 0;
 
     for (;;) {
-      if (is_preempted()) return "preempted";
+      if (is_preempted()) return NavStatus::Preempted;
       if (!pilot_.armed()) throw std::runtime_error("Autopilot disarmed mid-flight");
 
       auto snap = perception_.snapshot();
@@ -603,7 +605,7 @@ public:
       if (now - sim_start > sim_timeout ||
           ironlark::mav::monotonic_sec() - wall_start > std::max(4.0 * sim_timeout, 120.0)) {
         brake_active(max_speed);
-        return "failed";
+        return NavStatus::Failed;
       }
 
       if (abort_if_blocked) {
@@ -614,31 +616,17 @@ public:
         } else if (frontier_stalled(now - best_dist_t, best_dist, goal[0] - pos[0], goal[1] - pos[1],
                                     traj ? pilot_.ekf_vel_webots() : std::nullopt)) {
           brake_active(max_speed);
-          return "failed";
+          return NavStatus::Failed;
         }
       }
 
-      if (traj) {
-        if (through) {
-          double v_now = traj->arc_at(now)[1];
-          auto lim_h = limits(max_speed, normal_speed);
-          double handoff =
-              v_now * v_now / (2.0 * 0.75 * lim_h.a_brake) + v_now * (lim_h.a_brake / (0.8 * lim_h.jerk) + latency());
-          if (abort_if_blocked) handoff = std::min(handoff, 2.2);
-          if (max_handoff) handoff = std::min(handoff, *max_handoff);
-          if (traj->remaining_length(now) <= std::max(tolerance, handoff)) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "%.2f,%.2f,%.2f", traj->goal[0], traj->goal[1], traj->goal[2]);
-            pilot_.event("ARRIVED", buf);
-            return "reached";
-          }
-        } else if (now >= traj->t_motion_end() && ironlark::kernels::v3_dist(pos, traj->goal) <= tolerance) {
-          char buf[64];
-          std::snprintf(buf, sizeof(buf), "%.2f,%.2f,%.2f", traj->goal[0], traj->goal[1], traj->goal[2]);
-          pilot_.event("ARRIVED", buf);
-          clear_active_nav();
-          return "reached";
-        }
+      if (traj && goal_reached(*traj, now, pos, tolerance, through, abort_if_blocked, max_speed, normal_speed,
+                               max_handoff)) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.2f,%.2f,%.2f", traj->goal[0], traj->goal[1], traj->goal[2]);
+        pilot_.event("ARRIVED", buf);
+        if (!through) clear_active_nav();
+        return NavStatus::Reached;
       }
 
       if (!snap.healthy && pilot_.ekf_source() == 2) {
@@ -668,7 +656,7 @@ public:
           last_plan = -999.0;
           if (stall_count >= 2) {
             clear_active_nav();
-            return "failed";
+            return NavStatus::Failed;
           }
         }
       } else {
@@ -701,8 +689,7 @@ public:
           wait_preempt(ironlark::traj::DT);
           continue;
         }
-        auto stop = stop_on_target(traj, goal, pos, ekf_vel, tolerance, lim);
-        if (stop) {
+        if (auto stop = stop_on_target(traj, goal, pos, ekf_vel, tolerance, lim)) {
           streamer_.commit(stop);
           braking_ = traj = stop;
           show_traj(*stop);
@@ -725,85 +712,14 @@ public:
         const ironlark::traj::MapView *plan_view = &view;
         bool used_relaxed = false;
         int max_exp = allow_unknown ? 7500 : 4500;
-        auto path =
-            ironlark::nav::plan_path(*plan_view->map, start_st.p, goal, PLAN_Z_LEVEL, allow_unknown, 1.35, max_exp);
-        if (path.empty()) {
-          path = ironlark::nav::plan_path(*plan_view->map, start_st.p, goal, PLAN_Z, allow_unknown, 1.35, max_exp);
-        }
-        if (path.empty() && !allow_unknown && !abort_if_blocked) {
-          path = ironlark::nav::plan_path(*plan_view->map, start_st.p, goal, PLAN_Z, true, 1.35, 4500);
-        }
-        bool can_relax = (!abort_if_blocked) || allow_relaxed;
-        if (can_relax && (path.empty() || (!abort_if_blocked && path_length(path) > 28.0))) {
-          map_buf->relaxed_into(*relaxed_buf);
-          relaxed_buf->inflated_obstacles();
-          r_view.invalidate_cache();
-          bool r_unk = (path.empty() && !abort_if_blocked) ? true : allow_unknown;
-          auto r_path = ironlark::nav::plan_path(*r_view.map, start_st.p, goal, PLAN_Z_LEVEL, r_unk, 1.35, 7500);
-          if (r_path.empty()) {
-            r_path = ironlark::nav::plan_path(*r_view.map, start_st.p, goal, PLAN_Z, r_unk, 1.35, 7500);
-          }
-          if (!r_path.empty()) {
-            if (path.empty()) {
-              if (!abort_if_blocked || path_min_clearance(view, r_path) >= 1.25) {
-                plan_view = &r_view;
-                path = std::move(r_path);
-                used_relaxed = true;
-              }
-            } else {
-              double full_len = path_length(path);
-              double rel_len = path_length(r_path);
-              if (rel_len * 1.8 < full_len && full_len - rel_len > 12.0 && path_min_clearance(view, r_path) >= 1.20) {
-                plan_view = &r_view;
-                path = std::move(r_path);
-                used_relaxed = true;
-              }
-            }
-          }
-          if (used_relaxed) {
-            lim = limits(max_speed.value_or(normal_speed), normal_speed);
-          }
-        }
+        auto path = plan_goal_path(*map_buf, *relaxed_buf, view, r_view, start_st.p, goal, allow_unknown,
+                                   abort_if_blocked, allow_relaxed, max_exp, plan_view, used_relaxed);
+        if (used_relaxed) lim = limits(max_speed.value_or(normal_speed), normal_speed);
 
-        std::shared_ptr<ironlark::traj::Trajectory> cand;
-        std::shared_ptr<const ironlark::traj::Trajectory> brk_prefix;
-        if (!path.empty()) {
-          path = exact_goal(*plan_view, path, goal, allow_unknown);
-          bool periodic_reverse = false;
-          if (traj && !blocked && leg_blocked > 0 && path.size() >= 2) {
-            double vx = start_st.v[0], vy = start_st.v[1];
-            double sx = path[1][0] - path[0][0], sy = path[1][1] - path[0][1];
-            if (std::hypot(vx, vy) > 0.4 && std::hypot(sx, sy) > 0.2 && (vx * sx + vy * sy) < 0.0) {
-              periodic_reverse = true;
-            }
-          }
-          if (!traj || blocked || (!periodic_reverse && path_length(path) + 1.5 < traj->remaining_length(t_r))) {
-            cand = ironlark::traj::build(path, start_st, plan_view, lim, t_r, allow_unknown, path.back());
-            if (!cand && ironlark::kernels::v3_norm_xy(start_st.v) > 0.15) {
-              auto cur_t = streamer_.at(t_r);
-              if (cur_t && t_r < cur_t->t_motion_end()) {
-                auto [stop, prefix] = turnaround(cur_t, t_r, *plan_view, lim, allow_unknown);
-                if (stop) {
-                  double t_stop = stop->t_motion_end();
-                  auto stop_st = stop->sample(t_stop);
-                  auto path2 = ironlark::nav::plan_path(*plan_view->map, stop_st.p, goal, PLAN_Z_LEVEL, allow_unknown,
-                                                        1.35, max_exp);
-                  if (path2.empty()) {
-                    path2 = ironlark::nav::plan_path(*plan_view->map, stop_st.p, goal, PLAN_Z, allow_unknown, 1.35,
-                                                     max_exp);
-                  }
-                  if (!path2.empty()) {
-                    path2 = exact_goal(*plan_view, path2, goal, allow_unknown);
-                    cand = ironlark::traj::build(path2, stop_st, plan_view, lim, t_stop, allow_unknown, path2.back());
-                    if (cand) brk_prefix = prefix;
-                  }
-                }
-              }
-            }
-          }
-        }
-
+        auto [cand, brk_prefix] = build_or_turnaround(path, *plan_view, start_st, goal, lim, t_r, allow_unknown,
+                                                      max_exp, traj, blocked, leg_blocked);
         note_plan_time(t_wall, plan_start);
+
         if (cand && cand->t0 == t_r && streamer_.now() > t_r - 0.02 && ironlark::kernels::v3_norm(start_st.v) < 0.05) {
           cand->t0 = streamer_.now() + 0.06;
         }
@@ -836,33 +752,14 @@ public:
           traj.reset();
           set_active_path({});
           if (!blocked_since) blocked_since = now;
-          if (abort_if_blocked && (now - *blocked_since > 2.0 || leg_brakes >= 3)) return "failed";
+          if (abort_if_blocked && (now - *blocked_since > 2.0 || leg_brakes >= 3)) return NavStatus::Failed;
         } else {
           last_plan = now;
         }
       } else if (traj && has_view &&
                  ((traj->horizon_limited && new_scan && now - last_retime >= 0.85) || pilot_.ekf_source() != source ||
                   (pending_src_retime_t && now >= *pending_src_retime_t))) {
-        if (pilot_.ekf_source() != source && pilot_.ekf_source() == 1) {
-          pending_src_retime_t = now + 0.6;
-        } else {
-          bool src_changed = (pilot_.ekf_source() != source) || (pending_src_retime_t && now >= *pending_src_retime_t);
-          if (pending_src_retime_t && now >= *pending_src_retime_t) pending_src_retime_t.reset();
-          double plan_start = streamer_.now();
-          double t_r = plan_start + latency();
-          if (streamer_.at(t_r) == traj && t_r < traj->t_motion_end()) {
-            double t_wall = ironlark::mav::monotonic_sec();
-            auto cand = ironlark::traj::retime(*traj, t_r, view, lim, allow_unknown);
-            note_plan_time(t_wall, plan_start);
-            bool meaningful = (cand && (src_changed || cand->t_motion_end() < traj->t_motion_end() - 0.25));
-            if (meaningful && streamer_.now() <= t_r - 0.02) {
-              nav_stats_.retime += 1;
-              commit_plan(cand);
-              traj = cand;
-            }
-          }
-          last_retime = now;
-        }
+        maybe_retime_traj(traj, view, lim, allow_unknown, now, source, pending_src_retime_t, last_retime);
       }
       source = pilot_.ekf_source();
 
@@ -880,7 +777,7 @@ public:
     }
   }
 
-  std::string explore_region(const Bounds3D &bounds, int max_frontiers = 4, double budget_s = 75.0) {
+  NavStatus explore_region(const Bounds3D &bounds, int max_frontiers = 4, double budget_s = 75.0) {
     set_active_explore_box(bounds);
     Vec3 pos0 = perception_.nav_pos();
     std::vector<Vec3> visited = {pos0};
@@ -888,7 +785,7 @@ public:
 
     while (static_cast<int>(visited.size()) - 1 < max_frontiers &&
            ((pilot_.has_sim_time() ? pilot_.sim_time() : 0.0) - start_sim) < budget_s) {
-      if (is_preempted()) return "preempted";
+      if (is_preempted()) return NavStatus::Preempted;
       Vec3 pos = perception_.nav_pos();
       auto snap = perception_.map_snapshot();
       auto cands = snap.frontiers(bounds, pos, visited, 3.2);
@@ -997,20 +894,20 @@ public:
       char det[64];
       std::snprintf(det, sizeof(det), "(%.1f, %.1f, %.1f)", (*target)[0], (*target)[1], (*target)[2]);
       set_phase("EXPLORE_FRONTIER", det);
-      std::string status = fly_to_goal(*target, target_allow_unk, 1.3, 28.0, std::nullopt, true, true, 3.6,
-                                       std::nullopt, target_relaxed);
-      if (status == "preempted") return "preempted";
+      NavStatus status = fly_to_goal(*target, target_allow_unk, 1.3, 28.0, std::nullopt, true, true, 3.6,
+                                     std::nullopt, target_relaxed);
+      if (status == NavStatus::Preempted) return NavStatus::Preempted;
       visited.push_back(*target);
-      if (status == "reached") frontiers_visited_.fetch_add(1, std::memory_order_relaxed);
+      if (status == NavStatus::Reached) frontiers_visited_.fetch_add(1, std::memory_order_relaxed);
     }
 
     free_volume_m3_ = std::round(perception_.map_free_volume_m3(bounds) * 10.0) / 10.0;
     set_active_frontiers({});
     set_active_explore_box(std::nullopt);
-    return "done";
+    return NavStatus::Reached;
   }
 
-  std::string settle_over(const Vec3 &target, double timeout_s = 4.5) {
+  NavStatus settle_over(const Vec3 &target, double timeout_s = 4.5) {
     auto [t_r, start] = stitch();
     double distance = ironlark::kernels::v3_dist(start.p, target);
     std::shared_ptr<ironlark::traj::Trajectory> hop;
@@ -1034,11 +931,11 @@ public:
           std::snprintf(buf, sizeof(buf), "%.2f,%.2f,%.2f", target[0], target[1], target[2]);
           pilot_.event("ARRIVED", buf);
         }
-        return "settled";
+        return NavStatus::Reached;
       }
       wait_preempt(0.02);
     }
-    return "preempted";
+    return NavStatus::Preempted;
   }
 
   void hold_loop() {
@@ -1053,34 +950,33 @@ public:
     }
   }
 
-  std::string execute_full_mission() {
+  std::pair<NavStatus, std::string> execute_full_mission() {
     ensure_airborne(brief_.home[2]);
 
     set_phase("OUTDOOR_TRANSIT");
-    std::string st = fly_to_goal(brief_.entrance_approach, true, 1.1, 70.0, std::nullopt, false, true);
-    if (st != "reached") return (st == "preempted") ? st : "Failed to reach cave entrance approach";
+    NavStatus st = fly_to_goal(brief_.entrance_approach, true, 1.1, 70.0, std::nullopt, false, true);
+    if (st != NavStatus::Reached) return {st, "Failed to reach cave entrance approach"};
 
     set_phase("ENTERING_INTERIOR");
     st = fly_to_goal(brief_.interior_entry, true, 1.0, 45.0, std::nullopt, false, true, 3.6, 1.8);
-    if (st != "reached") return (st == "preempted") ? st : "Failed to enter cave interior";
+    if (st != NavStatus::Reached) return {st, "Failed to enter cave interior"};
 
     set_phase("EXPLORING_INTERIOR");
-    st = explore_region(brief_.explore_bounds, 4, 75.0);
-    if (st == "preempted") return "preempted";
+    if (explore_region(brief_.explore_bounds, 4, 75.0) == NavStatus::Preempted) return {NavStatus::Preempted, {}};
 
     set_phase("EXITING_INTERIOR");
     st = fly_to_goal(brief_.interior_entry, true, 1.2, 45.0, std::nullopt, false, true);
-    if (st != "reached") return (st == "preempted") ? st : "Failed to reach cave exit staging point";
+    if (st != NavStatus::Reached) return {st, "Failed to reach cave exit staging point"};
     st = fly_to_goal(brief_.entrance_approach, true, 1.2, 45.0, std::nullopt, false, true);
-    if (st != "reached") return (st == "preempted") ? st : "Failed to exit cave outdoors";
+    if (st != NavStatus::Reached) return {st, "Failed to exit cave outdoors"};
 
     set_phase("RETURNING_HOME");
     st = fly_to_goal(brief_.home, true, 0.6, 75.0);
-    if (st != "reached") return (st == "preempted") ? st : "Failed to return to home pad";
-    if (settle_over(brief_.home, 4.5) == "preempted") return "preempted";
+    if (st != NavStatus::Reached) return {st, "Failed to return to home pad"};
+    if (settle_over(brief_.home, 4.5) == NavStatus::Preempted) return {NavStatus::Preempted, {}};
     land();
     set_phase("COMPLETED");
-    return "completed";
+    return {NavStatus::Reached, {}};
   }
 
   __attribute__((noinline, cold)) void write_report(const fs::path &run_dir, bool passed, const std::string &error) {
@@ -1341,6 +1237,127 @@ private:
     }
   }
 
+  bool goal_reached(const ironlark::traj::Trajectory &traj, double now, const Vec3 &pos, double tolerance,
+                    bool through, bool abort_if_blocked, std::optional<double> max_speed, double normal_speed,
+                    std::optional<double> max_handoff) const {
+    if (!through) {
+      return now >= traj.t_motion_end() && ironlark::kernels::v3_dist(pos, traj.goal) <= tolerance;
+    }
+    double v_now = traj.arc_at(now)[1];
+    auto lim_h = limits(max_speed, normal_speed);
+    double handoff =
+        v_now * v_now / (2.0 * 0.75 * lim_h.a_brake) + v_now * (lim_h.a_brake / (0.8 * lim_h.jerk) + latency());
+    if (abort_if_blocked) handoff = std::min(handoff, 2.2);
+    if (max_handoff) handoff = std::min(handoff, *max_handoff);
+    return traj.remaining_length(now) <= std::max(tolerance, handoff);
+  }
+
+  std::vector<Vec3> plan_goal_path(const ironlark::nav::OccupancyMap &map_buf, ironlark::nav::OccupancyMap &relaxed_buf,
+                                   const ironlark::traj::MapView &view, ironlark::traj::MapView &r_view,
+                                   const Vec3 &start_p, const Vec3 &goal, bool allow_unknown, bool abort_if_blocked,
+                                   bool allow_relaxed, int max_exp, const ironlark::traj::MapView *&plan_view,
+                                   bool &used_relaxed) const {
+    plan_view = &view;
+    used_relaxed = false;
+    auto path = ironlark::nav::plan_path(*view.map, start_p, goal, PLAN_Z_LEVEL, allow_unknown, 1.35, max_exp);
+    if (path.empty()) {
+      path = ironlark::nav::plan_path(*view.map, start_p, goal, PLAN_Z, allow_unknown, 1.35, max_exp);
+    }
+    if (path.empty() && !allow_unknown && !abort_if_blocked) {
+      path = ironlark::nav::plan_path(*view.map, start_p, goal, PLAN_Z, true, 1.35, 4500);
+    }
+    bool can_relax = (!abort_if_blocked) || allow_relaxed;
+    if (!can_relax || (!path.empty() && (abort_if_blocked || path_length(path) <= 28.0))) return path;
+
+    map_buf.relaxed_into(relaxed_buf);
+    relaxed_buf.inflated_obstacles();
+    r_view.invalidate_cache();
+    bool r_unk = (path.empty() && !abort_if_blocked) ? true : allow_unknown;
+    auto r_path = ironlark::nav::plan_path(*r_view.map, start_p, goal, PLAN_Z_LEVEL, r_unk, 1.35, 7500);
+    if (r_path.empty()) {
+      r_path = ironlark::nav::plan_path(*r_view.map, start_p, goal, PLAN_Z, r_unk, 1.35, 7500);
+    }
+    if (r_path.empty()) return path;
+
+    bool accept_relaxed = false;
+    if (path.empty()) {
+      accept_relaxed = !abort_if_blocked || path_min_clearance(view, r_path) >= 1.25;
+    } else {
+      double full_len = path_length(path);
+      double rel_len = path_length(r_path);
+      accept_relaxed = (rel_len * 1.8 < full_len && full_len - rel_len > 12.0 && path_min_clearance(view, r_path) >= 1.20);
+    }
+    if (accept_relaxed) {
+      plan_view = &r_view;
+      used_relaxed = true;
+      return r_path;
+    }
+    return path;
+  }
+
+  std::pair<std::shared_ptr<ironlark::traj::Trajectory>, std::shared_ptr<const ironlark::traj::Trajectory>>
+  build_or_turnaround(std::vector<Vec3> &path, const ironlark::traj::MapView &plan_view,
+                      const ironlark::traj::State &start_st, const Vec3 &goal, const ironlark::traj::Limits &lim,
+                      double t_r, bool allow_unknown, int max_exp,
+                      const std::shared_ptr<const ironlark::traj::Trajectory> &traj, bool blocked, int leg_blocked) {
+    if (path.empty()) return {nullptr, nullptr};
+    path = exact_goal(plan_view, path, goal, allow_unknown);
+
+    bool periodic_reverse = false;
+    if (traj && !blocked && leg_blocked > 0 && path.size() >= 2) {
+      double vx = start_st.v[0], vy = start_st.v[1];
+      double sx = path[1][0] - path[0][0], sy = path[1][1] - path[0][1];
+      periodic_reverse = (std::hypot(vx, vy) > 0.4 && std::hypot(sx, sy) > 0.2 && (vx * sx + vy * sy) < 0.0);
+    }
+    if (traj && !blocked && (periodic_reverse || path_length(path) + 1.5 >= traj->remaining_length(t_r))) {
+      return {nullptr, nullptr};
+    }
+
+    auto cand = ironlark::traj::build(path, start_st, &plan_view, lim, t_r, allow_unknown, path.back());
+    if (cand || ironlark::kernels::v3_norm_xy(start_st.v) <= 0.15) return {cand, nullptr};
+
+    auto cur_t = streamer_.at(t_r);
+    if (!cur_t || t_r >= cur_t->t_motion_end()) return {nullptr, nullptr};
+    auto [stop, prefix] = turnaround(cur_t, t_r, plan_view, lim, allow_unknown);
+    if (!stop) return {nullptr, nullptr};
+
+    double t_stop = stop->t_motion_end();
+    auto stop_st = stop->sample(t_stop);
+    auto path2 = ironlark::nav::plan_path(*plan_view.map, stop_st.p, goal, PLAN_Z_LEVEL, allow_unknown, 1.35, max_exp);
+    if (path2.empty()) {
+      path2 = ironlark::nav::plan_path(*plan_view.map, stop_st.p, goal, PLAN_Z, allow_unknown, 1.35, max_exp);
+    }
+    if (path2.empty()) return {nullptr, nullptr};
+    path2 = exact_goal(plan_view, path2, goal, allow_unknown);
+    cand = ironlark::traj::build(path2, stop_st, &plan_view, lim, t_stop, allow_unknown, path2.back());
+    return {cand, cand ? prefix : nullptr};
+  }
+
+  void maybe_retime_traj(std::shared_ptr<const ironlark::traj::Trajectory> &traj, const ironlark::traj::MapView &view,
+                         const ironlark::traj::Limits &lim, bool allow_unknown, double now, int prev_source,
+                         std::optional<double> &pending_src_retime_t, double &last_retime) {
+    if (pilot_.ekf_source() != prev_source && pilot_.ekf_source() == 1) {
+      pending_src_retime_t = now + 0.6;
+      return;
+    }
+    bool src_changed = (pilot_.ekf_source() != prev_source) || (pending_src_retime_t && now >= *pending_src_retime_t);
+    if (pending_src_retime_t && now >= *pending_src_retime_t) pending_src_retime_t.reset();
+    double plan_start = streamer_.now();
+    double t_r = plan_start + latency();
+    if (streamer_.at(t_r) == traj && t_r < traj->t_motion_end()) {
+      double t_wall = ironlark::mav::monotonic_sec();
+      auto cand = ironlark::traj::retime(*traj, t_r, view, lim, allow_unknown);
+      note_plan_time(t_wall, plan_start);
+      bool meaningful = (cand && (src_changed || cand->t_motion_end() < traj->t_motion_end() - 0.25));
+      if (meaningful && streamer_.now() <= t_r - 0.02) {
+        nav_stats_.retime += 1;
+        commit_plan(cand);
+        traj = cand;
+      }
+    }
+    last_retime = now;
+  }
+
   std::pair<std::shared_ptr<const ironlark::traj::Trajectory>, std::shared_ptr<const ironlark::traj::Trajectory>>
   turnaround(const std::shared_ptr<const ironlark::traj::Trajectory> &cur, double t_r,
              const ironlark::traj::MapView &view, const ironlark::traj::Limits &lim, bool allow_unknown) {
@@ -1544,8 +1561,8 @@ int main(int argc, char **argv) {
     }
 
     if (!interactive) {
-      std::string outcome = exec_mgr.execute_full_mission();
-      if (outcome != "completed") throw std::runtime_error(outcome);
+      auto [status, err] = exec_mgr.execute_full_mission();
+      if (status != NavStatus::Reached) throw std::runtime_error(err.empty() ? "Mission preempted" : err);
       passed = true;
     } else {
       if (!standby) {
@@ -1564,8 +1581,8 @@ int main(int argc, char **argv) {
         const auto &cmd = *cmd_opt;
         const std::string &kind = cmd.at("cmd").as_str();
         if (kind == "mission") {
-          std::string res = exec_mgr.execute_full_mission();
-          if (res == "completed") {
+          auto [res, _] = exec_mgr.execute_full_mission();
+          if (res == NavStatus::Reached) {
             passed = true;
             exec_mgr.write_report(run_dir, passed, error_msg);
           }
@@ -1584,16 +1601,16 @@ int main(int argc, char **argv) {
               cmd.at("x0").as_num(), cmd.at("x1").as_num(), cmd.at("y0").as_num(), cmd.at("y1").as_num(), 1.8, 2.7};
           Vec3 center{0.5 * (b.x0 + b.x1), 0.5 * (b.y0 + b.y1), 2.2};
           exec_mgr.set_phase("TRANSIT_TO_REGION");
-          std::string st = exec_mgr.fly_to_goal(center, true, 2.2, 80.0);
-          if (st != "preempted") {
+          NavStatus st = exec_mgr.fly_to_goal(center, true, 2.2, 80.0);
+          if (st != NavStatus::Preempted) {
             exec_mgr.set_phase("EXPLORING_REGION");
             exec_mgr.explore_region(b, 6, 90.0);
           }
         } else if (kind == "rth") {
           if (pilot.armed()) {
             exec_mgr.set_phase("RETURNING_HOME");
-            std::string st = exec_mgr.fly_to_goal(brief.home, true, 0.6, 90.0);
-            if (st == "reached" && exec_mgr.settle_over(brief.home, 4.5) == "settled") {
+            NavStatus st = exec_mgr.fly_to_goal(brief.home, true, 0.6, 90.0);
+            if (st == NavStatus::Reached && exec_mgr.settle_over(brief.home, 4.5) == NavStatus::Reached) {
               exec_mgr.land();
               exec_mgr.write_report(run_dir, passed, error_msg);
             }
