@@ -403,7 +403,7 @@ public:
       std::lock_guard<std::mutex> lk(vol_mu_);
       if (now_m - vol_cache_t_ >= 1.0) {
         Bounds3D all_b{-41.0, 41.0, -41.0, 41.0, 1.0, 3.5};
-        vol_cache_val_ = std::round(perception_.map_snapshot().free_volume_m3(all_b) * 10.0) / 10.0;
+        vol_cache_val_ = std::round(perception_.map_free_volume_m3(all_b) * 10.0) / 10.0;
         vol_cache_t_ = now_m;
       }
       vol = vol_cache_val_;
@@ -531,8 +531,11 @@ public:
     double now_m = ironlark::mav::monotonic_sec();
     std::lock_guard<std::mutex> lk(map_cache_mu_);
     if (map_cache_body_.empty() || now_m - map_cache_t_ >= 0.85) {
-      auto snap = perception_.map_snapshot();
-      map_cache_body_ = ironlark::gcs::encode_map_slice_json(snap);
+      int nx = 0, ny = 0;
+      Vec3 origin{};
+      double res = 0.5;
+      perception_.map_slice_2d(1.1, 3.2, nx, ny, origin, res, map_slice_cells_);
+      map_cache_body_ = ironlark::gcs::encode_map_slice_json(nx, ny, origin, res, map_slice_cells_);
       uint32_t crc =
           ironlark::gcs::crc32_ieee(reinterpret_cast<const uint8_t *>(map_cache_body_.data()), map_cache_body_.size());
       char et[16];
@@ -571,7 +574,11 @@ public:
     set_active_goal(goal);
     std::shared_ptr<const ironlark::traj::Trajectory> traj;
     bool traj_relaxed = false;
-    std::optional<ironlark::traj::MapView> view;
+    auto map_buf = std::make_shared<ironlark::nav::OccupancyMap>();
+    auto relaxed_buf = std::make_shared<ironlark::nav::OccupancyMap>();
+    ironlark::traj::MapView view(std::static_pointer_cast<const ironlark::nav::OccupancyMap>(map_buf));
+    ironlark::traj::MapView r_view(std::static_pointer_cast<const ironlark::nav::OccupancyMap>(relaxed_buf));
+    bool has_view = false;
     int view_scans = -1;
     double last_plan = -999.0, last_retime = -999.0, last_log = -999.0;
     std::optional<double> blocked_since, diverged_since, unhealthy_since, pending_src_retime_t;
@@ -670,17 +677,22 @@ public:
 
       bool new_scan = (snap.scans != view_scans);
       if (new_scan) {
-        view.emplace(perception_.map_snapshot());
+        perception_.map_snapshot_into(*map_buf);
+        map_buf->inflated_obstacles();
+        view.invalidate_cache();
+        has_view = true;
         view_scans = snap.scans;
       }
       auto lim = limits(max_speed, normal_speed);
       int hit_idx = -1;
-      if (traj && new_scan && view) {
+      if (traj && new_scan && has_view) {
         if (traj_relaxed) {
-          ironlark::traj::MapView rchk(view->map->relaxed_copy());
-          hit_idx = ironlark::traj::first_collision(rchk, traj->remaining_points(now), allow_unknown);
+          map_buf->relaxed_into(*relaxed_buf);
+          relaxed_buf->inflated_obstacles();
+          r_view.invalidate_cache();
+          hit_idx = ironlark::traj::first_collision(r_view, traj->remaining_points(now), allow_unknown);
         } else {
-          hit_idx = ironlark::traj::first_collision(*view, traj->remaining_points(now), allow_unknown);
+          hit_idx = ironlark::traj::first_collision(view, traj->remaining_points(now), allow_unknown);
         }
       }
 
@@ -705,25 +717,27 @@ public:
       bool periodic = (traj && now - last_plan >= 6.0);
       bool retry = (!traj && now - last_plan >= 0.45);
 
-      if ((blocked || periodic || retry) && view) {
+      if ((blocked || periodic || retry) && has_view) {
         double plan_start = streamer_.now();
         auto [t_r, start_st] = stitch();
         double t_wall = ironlark::mav::monotonic_sec();
 
-        ironlark::traj::MapView plan_view = *view;
+        const ironlark::traj::MapView *plan_view = &view;
         bool used_relaxed = false;
         int max_exp = allow_unknown ? 7500 : 4500;
         auto path =
-            ironlark::nav::plan_path(*plan_view.map, start_st.p, goal, PLAN_Z_LEVEL, allow_unknown, 1.35, max_exp);
+            ironlark::nav::plan_path(*plan_view->map, start_st.p, goal, PLAN_Z_LEVEL, allow_unknown, 1.35, max_exp);
         if (path.empty()) {
-          path = ironlark::nav::plan_path(*plan_view.map, start_st.p, goal, PLAN_Z, allow_unknown, 1.35, max_exp);
+          path = ironlark::nav::plan_path(*plan_view->map, start_st.p, goal, PLAN_Z, allow_unknown, 1.35, max_exp);
         }
         if (path.empty() && !allow_unknown && !abort_if_blocked) {
-          path = ironlark::nav::plan_path(*plan_view.map, start_st.p, goal, PLAN_Z, true, 1.35, 4500);
+          path = ironlark::nav::plan_path(*plan_view->map, start_st.p, goal, PLAN_Z, true, 1.35, 4500);
         }
         bool can_relax = (!abort_if_blocked) || allow_relaxed;
         if (can_relax && (path.empty() || (!abort_if_blocked && path_length(path) > 28.0))) {
-          ironlark::traj::MapView r_view(view->map->relaxed_copy());
+          map_buf->relaxed_into(*relaxed_buf);
+          relaxed_buf->inflated_obstacles();
+          r_view.invalidate_cache();
           bool r_unk = (path.empty() && !abort_if_blocked) ? true : allow_unknown;
           auto r_path = ironlark::nav::plan_path(*r_view.map, start_st.p, goal, PLAN_Z_LEVEL, r_unk, 1.35, 7500);
           if (r_path.empty()) {
@@ -731,16 +745,16 @@ public:
           }
           if (!r_path.empty()) {
             if (path.empty()) {
-              if (!abort_if_blocked || path_min_clearance(*view, r_path) >= 1.25) {
-                plan_view = std::move(r_view);
+              if (!abort_if_blocked || path_min_clearance(view, r_path) >= 1.25) {
+                plan_view = &r_view;
                 path = std::move(r_path);
                 used_relaxed = true;
               }
             } else {
               double full_len = path_length(path);
               double rel_len = path_length(r_path);
-              if (rel_len * 1.8 < full_len && full_len - rel_len > 12.0 && path_min_clearance(*view, r_path) >= 1.20) {
-                plan_view = std::move(r_view);
+              if (rel_len * 1.8 < full_len && full_len - rel_len > 12.0 && path_min_clearance(view, r_path) >= 1.20) {
+                plan_view = &r_view;
                 path = std::move(r_path);
                 used_relaxed = true;
               }
@@ -754,7 +768,7 @@ public:
         std::shared_ptr<ironlark::traj::Trajectory> cand;
         std::shared_ptr<const ironlark::traj::Trajectory> brk_prefix;
         if (!path.empty()) {
-          path = exact_goal(plan_view, path, goal, allow_unknown);
+          path = exact_goal(*plan_view, path, goal, allow_unknown);
           bool periodic_reverse = false;
           if (traj && !blocked && leg_blocked > 0 && path.size() >= 2) {
             double vx = start_st.v[0], vy = start_st.v[1];
@@ -764,23 +778,23 @@ public:
             }
           }
           if (!traj || blocked || (!periodic_reverse && path_length(path) + 1.5 < traj->remaining_length(t_r))) {
-            cand = ironlark::traj::build(path, start_st, &plan_view, lim, t_r, allow_unknown, path.back());
+            cand = ironlark::traj::build(path, start_st, plan_view, lim, t_r, allow_unknown, path.back());
             if (!cand && ironlark::kernels::v3_norm_xy(start_st.v) > 0.15) {
               auto cur_t = streamer_.at(t_r);
               if (cur_t && t_r < cur_t->t_motion_end()) {
-                auto [stop, prefix] = turnaround(cur_t, t_r, plan_view, lim, allow_unknown);
+                auto [stop, prefix] = turnaround(cur_t, t_r, *plan_view, lim, allow_unknown);
                 if (stop) {
                   double t_stop = stop->t_motion_end();
                   auto stop_st = stop->sample(t_stop);
-                  auto path2 = ironlark::nav::plan_path(*plan_view.map, stop_st.p, goal, PLAN_Z_LEVEL, allow_unknown,
+                  auto path2 = ironlark::nav::plan_path(*plan_view->map, stop_st.p, goal, PLAN_Z_LEVEL, allow_unknown,
                                                         1.35, max_exp);
                   if (path2.empty()) {
-                    path2 =
-                        ironlark::nav::plan_path(*plan_view.map, stop_st.p, goal, PLAN_Z, allow_unknown, 1.35, max_exp);
+                    path2 = ironlark::nav::plan_path(*plan_view->map, stop_st.p, goal, PLAN_Z, allow_unknown, 1.35,
+                                                     max_exp);
                   }
                   if (!path2.empty()) {
-                    path2 = exact_goal(plan_view, path2, goal, allow_unknown);
-                    cand = ironlark::traj::build(path2, stop_st, &plan_view, lim, t_stop, allow_unknown, path2.back());
+                    path2 = exact_goal(*plan_view, path2, goal, allow_unknown);
+                    cand = ironlark::traj::build(path2, stop_st, plan_view, lim, t_stop, allow_unknown, path2.back());
                     if (cand) brk_prefix = prefix;
                   }
                 }
@@ -826,7 +840,7 @@ public:
         } else {
           last_plan = now;
         }
-      } else if (traj && view &&
+      } else if (traj && has_view &&
                  ((traj->horizon_limited && new_scan && now - last_retime >= 0.85) || pilot_.ekf_source() != source ||
                   (pending_src_retime_t && now >= *pending_src_retime_t))) {
         if (pilot_.ekf_source() != source && pilot_.ekf_source() == 1) {
@@ -838,7 +852,7 @@ public:
           double t_r = plan_start + latency();
           if (streamer_.at(t_r) == traj && t_r < traj->t_motion_end()) {
             double t_wall = ironlark::mav::monotonic_sec();
-            auto cand = ironlark::traj::retime(*traj, t_r, *view, lim, allow_unknown);
+            auto cand = ironlark::traj::retime(*traj, t_r, view, lim, allow_unknown);
             note_plan_time(t_wall, plan_start);
             bool meaningful = (cand && (src_changed || cand->t_motion_end() < traj->t_motion_end() - 0.25));
             if (meaningful && streamer_.now() <= t_r - 0.02) {
@@ -990,7 +1004,7 @@ public:
       if (status == "reached") frontiers_visited_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    free_volume_m3_ = std::round(perception_.map_snapshot().free_volume_m3(bounds) * 10.0) / 10.0;
+    free_volume_m3_ = std::round(perception_.map_free_volume_m3(bounds) * 10.0) / 10.0;
     set_active_frontiers({});
     set_active_explore_box(std::nullopt);
     return "done";
@@ -1427,6 +1441,7 @@ private:
 
   std::mutex map_cache_mu_;
   double map_cache_t_ = 0.0;
+  std::vector<uint8_t> map_slice_cells_;
   std::string map_cache_body_;
   std::string map_cache_etag_;
 

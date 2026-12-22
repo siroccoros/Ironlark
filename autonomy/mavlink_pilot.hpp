@@ -439,6 +439,7 @@ public:
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     fd_ = fd;
     buf_.clear();
+    buf_head_ = 0;
     buf_.reserve(32768);
     return true;
   }
@@ -526,6 +527,17 @@ private:
     uint8_t tmp[16384];
     ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
     if (n > 0) {
+      if (buf_head_ > 0) {
+        if (buf_head_ == buf_.size()) {
+          buf_.clear();
+          buf_head_ = 0;
+        } else if (buf_head_ >= 4096) {
+          size_t rem = buf_.size() - buf_head_;
+          std::memmove(buf_.data(), buf_.data() + buf_head_, rem);
+          buf_.resize(rem);
+          buf_head_ = 0;
+        }
+      }
       buf_.insert(buf_.end(), tmp, tmp + n);
       return 1;
     }
@@ -594,8 +606,16 @@ private:
   }
 
   bool parse_one(MavMsg &out) {
-    size_t pos = 0;
+    size_t pos = buf_head_;
     const size_t n = buf_.size();
+    auto advance_head = [&](size_t next_pos) {
+      if (next_pos >= buf_.size()) {
+        buf_.clear();
+        buf_head_ = 0;
+      } else {
+        buf_head_ = next_pos;
+      }
+    };
     while (pos < n) {
       uint8_t stx = buf_[pos];
       if (stx == 0xFE) {
@@ -614,7 +634,7 @@ private:
           bool ok = decode_known(msgid, src_sys, src_comp, &buf_[pos + 6], plen, out);
           pos += total;
           if (ok) {
-            buf_.erase(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(pos));
+            advance_head(pos);
             return true;
           }
         } else {
@@ -640,7 +660,7 @@ private:
           bool ok = decode_known(msgid, src_sys, src_comp, &buf_[pos + 10], plen, out);
           pos += total;
           if (ok) {
-            buf_.erase(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(pos));
+            advance_head(pos);
             return true;
           }
         } else {
@@ -650,13 +670,14 @@ private:
         ++pos;
       }
     }
-    if (pos > 0) buf_.erase(buf_.begin(), buf_.begin() + static_cast<ptrdiff_t>(pos));
+    advance_head(pos);
     return false;
   }
 
   std::atomic<int> fd_{-1};
   uint8_t seq_ = 0;
   std::vector<uint8_t> buf_;
+  size_t buf_head_ = 0;
 };
 
 struct EventEntry {

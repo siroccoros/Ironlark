@@ -253,11 +253,33 @@ public:
 
   OccupancyMap copy() const { return *this; }
 
+  void copy_into(OccupancyMap &dst) const {
+    dst.nx = nx;
+    dst.ny = ny;
+    dst.nz = nz;
+    dst.origin = origin;
+    dst.resolution = resolution;
+    dst.r_xy = r_xy;
+    dst.r_z = r_z;
+    dst.xy_offsets = xy_offsets;
+    dst.grid = grid;
+    dst.inflated = inflated;
+    dst.inflate_dirty = inflate_dirty;
+  }
+
+  void relaxed_into(OccupancyMap &dst) const {
+    copy_into(dst);
+    int nr = std::max(1, r_xy - 1);
+    if (dst.r_xy != nr || dst.xy_offsets.empty()) {
+      dst.r_xy = nr;
+      dst.build_xy_offsets(dst.r_xy);
+    }
+    dst.inflate_dirty = true;
+  }
+
   OccupancyMap relaxed_copy() const {
-    OccupancyMap snap = *this;
-    snap.r_xy = std::max(1, r_xy - 1);
-    snap.build_xy_offsets(snap.r_xy);
-    snap.inflate_dirty = true;
+    OccupancyMap snap;
+    relaxed_into(snap);
     return snap;
   }
 
@@ -531,6 +553,26 @@ public:
   OccupancyMap map_snapshot() const {
     std::lock_guard<std::mutex> lk(map_mu_);
     return occ_map_.copy();
+  }
+
+  void map_snapshot_into(OccupancyMap &dst) const {
+    std::lock_guard<std::mutex> lk(map_mu_);
+    occ_map_.copy_into(dst);
+  }
+
+  double map_free_volume_m3(const Bounds3D &bounds) const {
+    std::lock_guard<std::mutex> lk(map_mu_);
+    return occ_map_.free_volume_m3(bounds);
+  }
+
+  void map_slice_2d(double z_lo, double z_hi, int &nx_out, int &ny_out, Vec3 &origin_out, double &res_out,
+                    std::vector<uint8_t> &cells_out) const {
+    std::lock_guard<std::mutex> lk(map_mu_);
+    nx_out = occ_map_.nx;
+    ny_out = occ_map_.ny;
+    origin_out = occ_map_.origin;
+    res_out = occ_map_.resolution;
+    occ_map_.slice_2d(z_lo, z_hi, cells_out);
   }
 
   std::vector<std::array<double, 2>> trail_snapshot() const {
