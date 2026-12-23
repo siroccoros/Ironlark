@@ -12,35 +12,35 @@ concurrency:
 
 permissions:
   contents: read
+  packages: read
 
 env:
   WEBOTS_REPO: ${{ vars.WEBOTS_REPO || 'siroccoros/ironlark-webots' }}
-  WEBOTS_REF: ${{ vars.WEBOTS_REF || 'main' }}
+  WEBOTS_TAG: ${{ vars.WEBOTS_TAG || 'latest-main' }}
 
 jobs:
   fast-gate:
     name: Build + Fast C++20 Gate (ELF64, Firewall, Fuzzers, Microbench)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    container:
+      image: ghcr.io/siroccoros/ironlark-ci-env:ubuntu24.04
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --shm-size=1g
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - name: Checkout ironlark-webots
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.WEBOTS_REPO }}
-          ref: ${{ env.WEBOTS_REF }}
-          path: webots
-
-      - name: Install native build dependencies
+      - name: Fetch verified ironlark-webots Linux x86_64 release
         run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list || true
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang lld ninja-build python3 python3-numpy libzstd-dev
-
-      - name: Build libController from ironlark-webots
-        run: python3 webots/tools/build.py --no-cache lib/controller/libController.so
+          mkdir -p webots
+          BASE="https://github.com/${WEBOTS_REPO}/releases/download/${WEBOTS_TAG}"
+          curl -fsSL -o /tmp/webots.tar.zst "${BASE}/ironlark-webots-linux-x86_64.tar.zst"
+          curl -fsSL -o /tmp/webots.tar.zst.sha256 "${BASE}/ironlark-webots-linux-x86_64.tar.zst.sha256"
+          (cd /tmp && awk '{print $1 "  webots.tar.zst"}' webots.tar.zst.sha256 | sha256sum -c -)
+          tar -I 'zstd -d' -xf /tmp/webots.tar.zst -C webots
+          rm -f /tmp/webots.tar.zst /tmp/webots.tar.zst.sha256
 
       - name: Build all Ironlark C++20 binaries & plugins (zero cache)
         env:
@@ -62,9 +62,14 @@ jobs:
 
   flight-gate:
     name: Flight Gate (${{ matrix.label }})
-    needs: fast-gate
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    container:
+      image: ghcr.io/siroccoros/ironlark-ci-env:ubuntu24.04
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --shm-size=1g
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -84,35 +89,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Checkout ironlark-webots
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.WEBOTS_REPO }}
-          ref: ${{ env.WEBOTS_REF }}
-          path: webots
-
-      - name: Install build & headless GL dependencies
+      - name: Fetch verified ironlark-webots Linux x86_64 release
         run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list || true
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang lld ninja-build make python3 python3-venv python3-pip python3-numpy \
-            ca-certificates curl \
-            libassimp-dev libzstd-dev libfreetype-dev libpng-dev libjpeg-dev zlib1g-dev libfontconfig1 \
-            libgl1-mesa-dev libgl1-mesa-dri libegl1 libx11-dev libxcb1 libxkbcommon-x11-0 \
-            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
-            libxcb-render0 libxcb-render-util0 libxcb-shape0 libxcb-shm0 libxcb-sync1 \
-            libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 xvfb mesa-utils
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          mkdir -p webots
+          BASE="https://github.com/${WEBOTS_REPO}/releases/download/${WEBOTS_TAG}"
+          curl -fsSL -o /tmp/webots.tar.zst "${BASE}/ironlark-webots-linux-x86_64.tar.zst"
+          curl -fsSL -o /tmp/webots.tar.zst.sha256 "${BASE}/ironlark-webots-linux-x86_64.tar.zst.sha256"
+          (cd /tmp && awk '{print $1 "  webots.tar.zst"}' webots.tar.zst.sha256 | sha256sum -c -)
+          tar -I 'zstd -d' -xf /tmp/webots.tar.zst -C webots
+          rm -f /tmp/webots.tar.zst /tmp/webots.tar.zst.sha256
 
-      - name: Build ironlark-webots
-        run: python3 webots/tools/build.py --no-cache
-
-      - name: Setup native Ironlark + ArduPilot SITL
+      - name: Link pinned upstream SITL & Python runtime, cold-build Ironlark
         env:
           WEBOTS_HOME: ${{ github.workspace }}/webots
-        run: ./ironlark setup && ./ironlark doctor
+        run: |
+          mkdir -p .cache
+          ln -s /opt/ironlark-sitl/ardupilot .cache/ardupilot
+          ln -s /opt/ironlark-sitl/Webots_Python .cache/Webots_Python
+          ln -s /opt/ironlark-sitl/ARDUPILOT-LICENSE.txt .cache/ARDUPILOT-LICENSE.txt
+          ln -s /opt/ironlark-sitl/ardupilot-commit .cache/ardupilot-commit
+          ln -s /opt/ironlark-venv .venv
+          ./build.sh
+          ./ironlark doctor
 
       - name: Run zero-regression flight/recording gate
         env:
