@@ -1,0 +1,36 @@
+name: Publish CI Environment Container
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/ci/Dockerfile"
+      - ".github/workflows/sim-env.yml"
+      - "tools/build_sitl.py"
+      - "config/ardupilot-webots-clock.patch"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-sim-env:
+    name: Build & Push GHCR CI Environment Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push CI environment container
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-ci-env:ubuntu24.04"
+          docker build -f .github/ci/Dockerfile -t "$IMAGE" .
+          docker push "$IMAGE"

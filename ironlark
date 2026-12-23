@@ -51,7 +51,10 @@ def webots_home():
 
 
 def is_ironlark_webots(home):
-    return (home / "tools/build.py").is_file()
+    if (home / "tools/build.py").is_file():
+        return True
+    wb = home / "bin/webots-bin"
+    return wb.is_file() and b"--gpu-offscreen" in wb.read_bytes()
 
 
 def sitl_ready():
