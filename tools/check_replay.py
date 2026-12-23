@@ -44,13 +44,6 @@ def _parse_digests(raw):
     return out
 
 
-def digests(bag):
-    """Per topic: a SHA-256 digest of each recorded message (timestamp + payload) in order."""
-    ilbag = ROOT / "tools/ilbag"
-    raw = subprocess.check_output([str(ilbag), "digests", str(bag)])
-    return _parse_digests(raw)
-
-
 def compare(original, replayed):
     """Per topic, whether the replay holds the original's messages in order; a topic either bag
     lacks fails."""

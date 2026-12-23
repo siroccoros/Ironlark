@@ -560,9 +560,8 @@ std::vector<Aabb> extract_obstacle_aabbs(double pad = 0.38) {
         const double *s = wb_supervisor_field_get_sf_vec3f(sf);
         add_box(wT.t, axes, s[0], s[1], s[2]);
       }
-    } else if (gtype == "Cylinder" || gtype == "Cone") {
-      double d = 2.0 * wb_supervisor_field_get_sf_float(
-                           wb_supervisor_node_get_field(geom, gtype == "Cylinder" ? "radius" : "bottomRadius"));
+    } else if (gtype == "Cylinder") {
+      double d = 2.0 * wb_supervisor_field_get_sf_float(wb_supervisor_node_get_field(geom, "radius"));
       double h = wb_supervisor_field_get_sf_float(wb_supervisor_node_get_field(geom, "height"));
       add_box(wT.t, axes, d, d, h);
     }
@@ -1474,9 +1473,6 @@ public:
       }
       if (!gps_denied_boxes_.empty()) {
         if (static_cast<int>(denied) != last_denied_) {
-          char buf[128];
-          std::snprintf(buf, sizeof(buf), "{\"denied\": %s, \"time\": %.15g}\n", denied ? "true" : "false", now);
-          write_atomic_file(run_ / "gps-denied.json", buf);
           last_denied_ = static_cast<int>(denied);
           gps_injector_.set_denied(denied);
         }

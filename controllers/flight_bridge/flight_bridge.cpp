@@ -588,11 +588,9 @@ public:
       if (wb_.should_stop()) return -1;
       ssize_t n = ::recv(sock_, rxbuf, sizeof(rxbuf), 0);
       if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          if (++idle_ticks >= 50) {
-            idle_ticks = 0;
-            send_fdm();
-          }
+        if ((errno == EAGAIN || errno == EWOULDBLOCK) && ++idle_ticks >= 50) {
+          idle_ticks = 0;
+          send_fdm();
         }
         continue;
       }

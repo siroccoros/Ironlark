@@ -184,12 +184,6 @@ inline void control_points_into(const std::vector<Vec3> &poly, const std::vector
   ctrl.push_back(poly.back());
 }
 
-inline std::vector<Vec3> control_points(const std::vector<Vec3> &poly, const std::vector<double> &radii) {
-  std::vector<Vec3> ctrl;
-  control_points_into(poly, radii, ctrl);
-  return ctrl;
-}
-
 inline int spline_points_flat(const std::vector<Vec3> &ctrl, std::vector<double> &out_flat) {
   if (ctrl.empty()) return 0;
   auto &sc = traj_scratch();
@@ -203,16 +197,6 @@ inline int spline_points_flat(const std::vector<Vec3> &ctrl, std::vector<double>
   }
   if (static_cast<int>(out_flat.size()) < max_pts * 3) out_flat.resize(static_cast<size_t>(max_pts) * 3);
   return kernels::traj_spline_points(sc.c_flat.data(), n_ctrl, DS, out_flat.data(), max_pts);
-}
-
-inline std::vector<Vec3> spline_points(const std::vector<Vec3> &ctrl) {
-  auto &sc = traj_scratch();
-  int n = spline_points_flat(ctrl, sc.spline_flat);
-  std::vector<Vec3> out(static_cast<size_t>(n));
-  for (int i = 0; i < n; ++i) {
-    out[i] = {sc.spline_flat[i * 3 + 0], sc.spline_flat[i * 3 + 1], sc.spline_flat[i * 3 + 2]};
-  }
-  return out;
 }
 
 inline Geometry point_geometry(const Vec3 &p) {
@@ -383,19 +367,13 @@ inline Geometry geometry(const std::vector<Vec3> &ctrl) {
   }
 
   for (size_t idx = 1; idx + 1 < M; ++idx) {
-    if (speed[idx] < 1e-6) {
-      double target_s = s_raw[idx];
-      size_t best_j = 0;
-      double best_d = std::abs(g.s[0] - target_s);
-      for (size_t j = 1; j < N; ++j) {
-        double d = std::abs(g.s[j] - target_s);
-        if (d < best_d) {
-          best_d = d;
-          best_j = j;
-        }
-      }
-      g.kc[best_j] = 1e3;
-    }
+    if (speed[idx] >= 1e-6) continue;
+    double target_s = s_raw[idx];
+    auto it = std::lower_bound(g.s.begin(), g.s.end(), target_s);
+    size_t best_j = static_cast<size_t>(it - g.s.begin());
+    if (best_j >= N) best_j = N - 1;
+    if (best_j > 0 && std::abs(g.s[best_j - 1] - target_s) < std::abs(g.s[best_j] - target_s)) --best_j;
+    g.kc[best_j] = 1e3;
   }
   return g;
 }
@@ -527,38 +505,27 @@ inline bool speed_limits_into(const MapView *view, const std::vector<Vec3> &P, c
   }
   bool horizon_limited = false;
   if (view != nullptr && allow_unknown) {
-    int first_unk = -1;
+    size_t first_unk = N;
     for (size_t i = 0; i < N; ++i) {
       if (s[i] >= 1.0 && !view->is_known_free_pt(P[i])) {
-        first_unk = static_cast<int>(i);
+        first_unk = i;
         break;
       }
     }
-    if (first_unk >= 0) {
-      double s_u = s[static_cast<size_t>(first_unk)];
-      for (size_t i = 0; i < N; ++i) {
-        if (s[i] < s_u) {
-          double cap = std::sqrt(lim.v_unknown * lim.v_unknown + 2.0 * 0.75 * lim.a_brake * std::max(0.0, s_u - s[i]));
-          if (cap < v[i] - 1e-6) horizon_limited = true;
-          v[i] = std::min(v[i], cap);
-        } else {
-          v[i] = std::min(v[i], lim.v_unknown);
-        }
+    if (first_unk < N) {
+      double s_u = s[first_unk];
+      for (size_t i = 0; i < first_unk; ++i) {
+        double cap = std::sqrt(lim.v_unknown * lim.v_unknown + 2.0 * 0.75 * lim.a_brake * std::max(0.0, s_u - s[i]));
+        if (cap < v[i] - 1e-6) horizon_limited = true;
+        v[i] = std::min(v[i], cap);
       }
+      for (size_t i = first_unk; i < N; ++i)
+        v[i] = std::min(v[i], lim.v_unknown);
     }
   }
   for (double &vi : v)
     vi = std::max(vi, 0.05);
   return horizon_limited;
-}
-
-inline std::pair<std::vector<double>, bool> speed_limits(const MapView *view, const std::vector<Vec3> &P,
-                                                         const std::vector<Vec3> &T, const std::vector<Vec3> &K,
-                                                         const std::vector<double> &s, const std::vector<double> &kc,
-                                                         const Limits &lim, bool allow_unknown = true) {
-  std::vector<double> v;
-  bool h = speed_limits_into(view, P, T, K, s, kc, lim, allow_unknown, v);
-  return {std::move(v), h};
 }
 
 inline Profile speed_profile(const std::vector<double> &s_grid, const std::vector<double> &v_lim, double v0, double a0,
@@ -1016,15 +983,16 @@ inline std::optional<Profile> turnaround_stop(const Profile &prof, const Limits 
   double peak = std::min(-min_a, lim.a_brake);
   if (peak <= 0.0 || a < -peak) return std::nullopt;
   const int N = static_cast<int>(prof.v.size());
-  std::vector<double> strongest(static_cast<size_t>(N));
+  auto &sc = traj_scratch();
+  auto &strongest = sc.strongest;
+  strongest.resize(static_cast<size_t>(N));
   for (int t = 0; t < N; ++t)
     strongest[t] = std::max(a - step * t, -peak);
 
-  auto schedule = [&](int n) -> std::vector<double> {
-    std::vector<double> out(static_cast<size_t>(n + 1));
+  auto fill_schedule = [&](int n, std::vector<double> &out) {
+    out.resize(static_cast<size_t>(n + 1));
     for (int t = 0; t <= n; ++t)
       out[t] = std::max(strongest[t], (t - n) * step);
-    return out;
   };
   auto loss = [&](const std::vector<double> &acc) -> double {
     double sum = 0.0;
@@ -1035,32 +1003,36 @@ inline std::optional<Profile> turnaround_stop(const Profile &prof, const Limits 
 
   int lo = std::max(1, static_cast<int>(std::ceil(-a / step)));
   int hi = N - 2;
-  if (lo >= hi || loss(schedule(lo)) >= v || loss(schedule(hi)) < v) return std::nullopt;
+  if (lo >= hi) return std::nullopt;
+  fill_schedule(lo, sc.sh_acc);
+  if (loss(sc.sh_acc) >= v) return std::nullopt;
+  fill_schedule(hi, sc.lg_acc);
+  if (loss(sc.lg_acc) < v) return std::nullopt;
   while (hi - lo > 1) {
     int mid = (lo + hi) / 2;
-    if (loss(schedule(mid)) < v)
+    fill_schedule(mid, sc.sh_acc);
+    if (loss(sc.sh_acc) < v)
       lo = mid;
     else
       hi = mid;
   }
-  auto sh = schedule(lo);
-  sh.push_back(0.0);
-  auto lg = schedule(hi);
-  double sh_loss = loss(sh);
-  double weight = (v - sh_loss) / (loss(lg) - sh_loss);
+  fill_schedule(lo, sc.sh_acc);
+  sc.sh_acc.push_back(0.0);
+  fill_schedule(hi, sc.lg_acc);
+  double sh_loss = loss(sc.sh_acc);
+  double weight = (v - sh_loss) / (loss(sc.lg_acc) - sh_loss);
   Profile out;
-  out.a.resize(lg.size());
-  out.v.resize(lg.size());
-  out.s.resize(lg.size());
-  for (size_t i = 0; i < lg.size(); ++i)
-    out.a[i] = sh[i] + weight * (lg[i] - sh[i]);
+  out.a.resize(sc.lg_acc.size());
+  out.v.resize(sc.lg_acc.size());
+  out.s.resize(sc.lg_acc.size());
+  for (size_t i = 0; i < sc.lg_acc.size(); ++i)
+    out.a[i] = sc.sh_acc[i] + weight * (sc.lg_acc[i] - sc.sh_acc[i]);
   out.v[0] = v;
   out.s[0] = 0.0;
-  for (size_t i = 0; i + 1 < lg.size(); ++i) {
+  for (size_t i = 0; i + 1 < sc.lg_acc.size(); ++i)
     out.v[i + 1] = out.v[i] + (out.a[i + 1] + out.a[i]) * (DT * 0.5);
-  }
   out.v.back() = 0.0;
-  for (size_t i = 0; i + 1 < lg.size(); ++i) {
+  for (size_t i = 0; i + 1 < sc.lg_acc.size(); ++i) {
     if (out.v[i] < 0.0) return std::nullopt;
     out.s[i + 1] = out.s[i] + (out.v[i + 1] + out.v[i]) * (DT * 0.5);
   }

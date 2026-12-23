@@ -818,76 +818,72 @@ public:
           break;
         }
       }
+
+      std::optional<ironlark::nav::OccupancyMap> r_snap_opt;
+      std::optional<ironlark::traj::MapView> snap_view_opt;
+      auto ensure_relaxed = [&] {
+        if (!r_snap_opt) r_snap_opt = snap.relaxed_copy();
+        if (!snap_view_opt) snap_view_opt.emplace(snap);
+      };
+
       if (!target && !scored.empty()) {
-        auto r_snap = snap.relaxed_copy();
-        ironlark::traj::MapView snap_view(snap);
-        std::vector<bool> unk_opts =
-            (frontiers_visited_.load() == 0) ? std::vector<bool>{false, true} : std::vector<bool>{false};
-        for (bool unk_opt : unk_opts) {
+        ensure_relaxed();
+        const int n_unk = (frontiers_visited_.load() == 0) ? 2 : 1;
+        for (int ui = 0; ui < n_unk && !target; ++ui) {
+          bool unk_opt = (ui == 1);
           for (const auto &[_, cand] : scored) {
-            auto p = ironlark::nav::plan_path(r_snap, pos, cand, PLAN_Z_LEVEL, unk_opt, 1.35, 4000);
-            if (p.empty()) p = ironlark::nav::plan_path(r_snap, pos, cand, PLAN_Z, unk_opt, 1.35, 4000);
-            if (!p.empty() && path_min_clearance(snap_view, p) >= 1.25) {
-              target = cand;
-              target_relaxed = true;
-              target_allow_unk = unk_opt;
-              break;
-            }
+            auto p = ironlark::nav::plan_path(*r_snap_opt, pos, cand, PLAN_Z_LEVEL, unk_opt, 1.35, 4000);
+            if (p.empty()) p = ironlark::nav::plan_path(*r_snap_opt, pos, cand, PLAN_Z, unk_opt, 1.35, 4000);
+            if (p.empty() || path_min_clearance(*snap_view_opt, p) < 1.25) continue;
+            target = cand;
+            target_relaxed = true;
+            target_allow_unk = unk_opt;
+            break;
           }
-          if (target) break;
         }
       }
       if (!target && frontiers_visited_.load() == 0) {
         int lo[3], hi[3];
         snap.world_to_idx({bounds.x0 + 5.0, bounds.y0, 2.0}, lo[0], lo[1], lo[2]);
         snap.world_to_idx({bounds.x1, bounds.y1, 2.5}, hi[0], hi[1], hi[2]);
-        lo[0] = std::max(0, lo[0]);
-        lo[1] = std::max(0, lo[1]);
-        lo[2] = std::max(0, lo[2]);
+        for (int k = 0; k < 3; ++k) lo[k] = std::max(0, lo[k]);
         hi[0] = std::min(snap.nx - 1, hi[0]);
         hi[1] = std::min(snap.ny - 1, hi[1]);
         hi[2] = std::min(snap.nz - 1, hi[2]);
+        std::vector<Vec3> pts;
         if (hi[0] >= lo[0] && hi[1] >= lo[1] && hi[2] >= lo[2]) {
-          ironlark::traj::MapView snap_view(snap);
-          auto r_snap = snap.relaxed_copy();
+          ensure_relaxed();
           const auto &inf = snap.inflated_obstacles();
-          std::vector<Vec3> pts;
-          for (int x = lo[0]; x <= hi[0]; ++x)
-            for (int y = lo[1]; y <= hi[1]; ++y)
+          const auto &clr2d = snap_view_opt->clear2d();
+          for (int x = lo[0]; x <= hi[0]; ++x) {
+            for (int y = lo[1]; y <= hi[1]; ++y) {
+              if (clr2d[x * snap.ny + y] < 1.45) continue;
               for (int z = lo[2]; z <= hi[2]; ++z) {
                 int idx = snap.flat_idx(x, y, z);
-                if (snap.grid[idx] < -0.45f && !inf[idx]) {
-                  Vec3 wp = snap.idx_to_world(x, y, z);
-                  if (snap_view.clearance_pt(wp) >= 1.45) pts.push_back(wp);
-                }
-              }
-          if (!pts.empty()) {
-            std::sort(pts.begin(), pts.end(), [](const Vec3 &a, const Vec3 &b) {
-              return (a[0] + 0.35 * std::abs(a[1])) > (b[0] + 0.35 * std::abs(b[1]));
-            });
-            size_t step = std::max<size_t>(1, pts.size() / 12);
-            size_t tried = 0;
-            for (size_t i = 0; i < pts.size() && tried < 12; i += step, ++tried) {
-              const Vec3 &cand = pts[i];
-              bool close = false;
-              for (const auto &v : visited) {
-                if (std::hypot(cand[0] - v[0], cand[1] - v[1]) < 3.2) {
-                  close = true;
-                  break;
-                }
-              }
-              if (close) continue;
-              if (!ironlark::nav::plan_path(snap, pos, cand, PLAN_Z, false, 1.35, 3500).empty()) {
-                target = cand;
-                break;
-              }
-              auto rp = ironlark::nav::plan_path(r_snap, pos, cand, PLAN_Z, false, 1.35, 3500);
-              if (!rp.empty() && path_min_clearance(snap_view, rp) >= 1.25) {
-                target = cand;
-                target_relaxed = true;
-                break;
+                if (snap.grid[idx] < -0.45f && !inf[idx]) pts.push_back(snap.idx_to_world(x, y, z));
               }
             }
+          }
+        }
+        std::sort(pts.begin(), pts.end(), [](const Vec3 &a, const Vec3 &b) {
+          return (a[0] + 0.35 * std::abs(a[1])) > (b[0] + 0.35 * std::abs(b[1]));
+        });
+        size_t step = std::max<size_t>(1, pts.size() / 12);
+        for (size_t i = 0, tried = 0; i < pts.size() && tried < 12; i += step, ++tried) {
+          const Vec3 &cand = pts[i];
+          bool close = std::any_of(visited.begin(), visited.end(), [&](const Vec3 &v) {
+            return std::hypot(cand[0] - v[0], cand[1] - v[1]) < 3.2;
+          });
+          if (close) continue;
+          if (!ironlark::nav::plan_path(snap, pos, cand, PLAN_Z, false, 1.35, 3500).empty()) {
+            target = cand;
+            break;
+          }
+          auto rp = ironlark::nav::plan_path(*r_snap_opt, pos, cand, PLAN_Z, false, 1.35, 3500);
+          if (!rp.empty() && path_min_clearance(*snap_view_opt, rp) >= 1.25) {
+            target = cand;
+            target_relaxed = true;
+            break;
           }
         }
       }
@@ -1548,8 +1544,8 @@ int main(int argc, char **argv) {
       ironlark::gcs::GcsCallbacks cbs;
       cbs.state_json = [&] { return exec_mgr.gcs_state_json(); };
       cbs.map_json_and_etag = [&] { return exec_mgr.gcs_map_json_and_etag(); };
-      cbs.camera_frame = [&](uint64_t after, int tmo, ironlark::nav::CameraFrame &f) {
-        return perception.gcs_camera_frame(after, tmo, f);
+      cbs.camera_frame = [&](uint64_t after, ironlark::nav::CameraFrame &f) {
+        return perception.gcs_camera_frame(after, f);
       };
       cbs.submit_command = [&](const ironlark::json::Value &cmd) { return exec_mgr.submit_command(cmd); };
       gcs_server = std::make_unique<ironlark::gcs::GcsServer>(std::move(html), std::move(cbs));
@@ -1615,19 +1611,16 @@ int main(int argc, char **argv) {
             exec_mgr.explore_region(b, 6, 90.0);
           }
         } else if (kind == "rth") {
-          if (pilot.armed()) {
-            exec_mgr.set_phase("RETURNING_HOME");
-            NavStatus st = exec_mgr.fly_to_goal(brief.home, true, 0.6, 90.0);
-            if (st == NavStatus::Reached && exec_mgr.settle_over(brief.home, 4.5) == NavStatus::Reached) {
-              exec_mgr.land();
-              exec_mgr.write_report(run_dir, passed, error_msg);
-            }
-          }
+          if (!pilot.armed()) continue;
+          exec_mgr.set_phase("RETURNING_HOME");
+          NavStatus st = exec_mgr.fly_to_goal(brief.home, true, 0.6, 90.0);
+          if (st != NavStatus::Reached || exec_mgr.settle_over(brief.home, 4.5) != NavStatus::Reached) continue;
+          exec_mgr.land();
+          exec_mgr.write_report(run_dir, passed, error_msg);
         } else if (kind == "land") {
-          if (pilot.armed()) {
-            exec_mgr.land();
-            exec_mgr.write_report(run_dir, passed, error_msg);
-          }
+          if (!pilot.armed()) continue;
+          exec_mgr.land();
+          exec_mgr.write_report(run_dir, passed, error_msg);
         } else if (kind == "hold") {
           exec_mgr.hold_loop();
         }

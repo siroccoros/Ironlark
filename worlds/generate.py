@@ -949,9 +949,7 @@ def mission_world(seed=7, tex_url="textures"):
         "Oak",
         "OilBarrel",
         "WoodenPalletStack",
-        "WoodenBox",
         "CardboardBox",
-        "PipeSection",
         "StreetLight",
         "EmergencyExitSign",
         "Silo",
@@ -1186,8 +1184,6 @@ def canyon_world(seed=7, tex_url="textures"):
     protos = [
         "SandyGround",
         "RoughOak",
-        "OilBarrel",
-        "WoodenBox",
     ]
     wbt = "\n".join(
         [

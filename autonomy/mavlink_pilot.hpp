@@ -992,24 +992,20 @@ public:
     Vec3 offset{};
     {
       std::lock_guard<std::mutex> lk(state_mu_);
+      std::optional<Vec3> ekf;
       if (ekf_source_.load(std::memory_order_acquire) == 1 && gps_fix_.load(std::memory_order_acquire) >= 3 &&
           !clock_offsets_.empty()) {
-        auto clk = median_clock_offset_locked();
-        if (clk) {
-          auto ekf = ekf_position_at_locked(capture_s.value_or(stamp_s) + *clk);
-          if (ekf) {
-            Vec3 errs = {(*ekf)[0] - pos_webots[0], (*ekf)[1] - pos_webots[1], (*ekf)[2] - pos_webots[2]};
-            double drift = std::hypot(errs[0] - frame_offset_[0], errs[1] - frame_offset_[1]);
-            if (drift > 2.5) {
-              frame_offset_ = errs;
-            } else {
-              double spd_xy = ekf_vel_webots_ ? std::hypot((*ekf_vel_webots_)[0], (*ekf_vel_webots_)[1]) : 0.0;
-              if (spd_xy < 0.55) {
-                for (int k = 0; k < 3; ++k)
-                  frame_offset_[k] = 0.92 * frame_offset_[k] + 0.08 * errs[k];
-              }
-            }
-          }
+        if (auto clk = median_clock_offset_locked()) ekf = ekf_position_at_locked(capture_s.value_or(stamp_s) + *clk);
+      }
+      if (ekf) {
+        Vec3 errs = {(*ekf)[0] - pos_webots[0], (*ekf)[1] - pos_webots[1], (*ekf)[2] - pos_webots[2]};
+        double drift = std::hypot(errs[0] - frame_offset_[0], errs[1] - frame_offset_[1]);
+        double spd_xy = ekf_vel_webots_ ? std::hypot((*ekf_vel_webots_)[0], (*ekf_vel_webots_)[1]) : 0.0;
+        if (drift > 2.5) {
+          frame_offset_ = errs;
+        } else if (spd_xy < 0.55) {
+          for (int k = 0; k < 3; ++k)
+            frame_offset_[k] = 0.92 * frame_offset_[k] + 0.08 * errs[k];
         }
       }
       offset = frame_offset_;

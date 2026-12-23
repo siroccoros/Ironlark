@@ -512,11 +512,12 @@ def flight(
                     print("World left open. Ctrl+C to exit.", flush=True)
                     webots.wait()
             except KeyboardInterrupt:
-                if interactive and sitl and webots and (run / "world-ready").exists():
-                    try:
-                        end_sensing(run, (webots, sitl), timeout=2.0)
-                    except RuntimeError as error:
-                        print(f"Sensing shutdown: {error}", file=sys.stderr)
+                if not (interactive and sitl and webots and (run / "world-ready").exists()):
+                    raise
+                try:
+                    end_sensing(run, (webots, sitl), timeout=2.0)
+                except RuntimeError as error:
+                    print(f"Sensing shutdown: {error}", file=sys.stderr)
                 raise
             finally:
                 (run / "mission-done").touch()

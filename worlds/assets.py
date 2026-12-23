@@ -21,7 +21,6 @@ PROTO_URLS = {
     # HDRI skyboxes & matching directional/IBL lighting
     "TexturedBackground": f"{WEBOTS_CDN}/objects/backgrounds/protos/TexturedBackground.proto",
     # PBR material appearances
-    "Asphalt": f"{WEBOTS_CDN}/appearances/protos/Asphalt.proto",
     "CorrugatedMetal": f"{WEBOTS_CDN}/appearances/protos/CorrugatedMetal.proto",
     "DryMud": f"{WEBOTS_CDN}/appearances/protos/DryMud.proto",
     "FormedConcrete": f"{WEBOTS_CDN}/appearances/protos/FormedConcrete.proto",
@@ -32,9 +31,7 @@ PROTO_URLS = {
     "Roughcast": f"{WEBOTS_CDN}/appearances/protos/Roughcast.proto",
     "RoughConcrete": f"{WEBOTS_CDN}/appearances/protos/RoughConcrete.proto",
     "RoughOak": f"{WEBOTS_CDN}/appearances/protos/RoughOak.proto",
-    "RustyMetal": f"{WEBOTS_CDN}/appearances/protos/RustyMetal.proto",
     "SandyGround": f"{WEBOTS_CDN}/appearances/protos/SandyGround.proto",
-    "ThreadMetalPlate": f"{WEBOTS_CDN}/appearances/protos/ThreadMetalPlate.proto",
     # Foliage
     "Pine": f"{WEBOTS_CDN}/objects/trees/protos/Pine.proto",
     "Oak": f"{WEBOTS_CDN}/objects/trees/protos/Oak.proto",
@@ -44,13 +41,10 @@ PROTO_URLS = {
     "WoodenPalletStack": f"{WEBOTS_CDN}/objects/factory/pallet/protos/WoodenPalletStack.proto",
     "WoodenBox": f"{WEBOTS_CDN}/objects/factory/containers/protos/WoodenBox.proto",
     "CardboardBox": f"{WEBOTS_CDN}/objects/factory/containers/protos/CardboardBox.proto",
-    "PlasticCrate": f"{WEBOTS_CDN}/objects/factory/containers/protos/PlasticCrate.proto",
-    "PipeSection": f"{WEBOTS_CDN}/objects/factory/pipes/protos/PipeSection.proto",
     "WorkBarrier": f"{WEBOTS_CDN}/objects/traffic/protos/WorkBarrier.proto",
     "TrafficCone": f"{WEBOTS_CDN}/objects/traffic/protos/TrafficCone.proto",
     "StreetLight": f"{WEBOTS_CDN}/objects/traffic/protos/StreetLight.proto",
     "UrbanFence": f"{WEBOTS_CDN}/objects/street_furniture/protos/UrbanFence.proto",
-    "DoubleFluorescentLamp": f"{WEBOTS_CDN}/objects/lights/protos/DoubleFluorescentLamp.proto",
     "EmergencyExitSign": f"{WEBOTS_CDN}/objects/hospital/protos/EmergencyExitSign.proto",
     "Warehouse": f"{WEBOTS_CDN}/objects/buildings/protos/Warehouse.proto",
     "Silo": f"{WEBOTS_CDN}/objects/buildings/protos/Silo.proto",

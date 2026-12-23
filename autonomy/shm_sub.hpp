@@ -156,17 +156,11 @@ public:
     return lidar_count_;
   }
 
-  bool wait_camera(uint64_t after_seq, int timeout_ms, uint64_t &out_seq, int &out_w, int &out_h, int64_t &out_recv_ms,
+  bool wait_camera(uint64_t after_seq, uint64_t &out_seq, int &out_w, int &out_h, int64_t &out_recv_ms,
                    std::vector<uint8_t> &out_buf) {
-    std::unique_lock<std::mutex> lk(cam_mu_);
-    bool ready = (cam_seq_ != 0 && cam_seq_ != after_seq);
-    if (!ready && timeout_ms > 0) {
-      ready = cam_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
-        return (cam_seq_ != 0 && cam_seq_ != after_seq) || stop_.load(std::memory_order_acquire);
-      });
-    }
-    if (stop_.load(std::memory_order_acquire) || !ready || cam_seq_ == 0 || cam_seq_ == after_seq) return false;
-    if (cam_data_.size() <= 4) return false;
+    std::lock_guard<std::mutex> lk(cam_mu_);
+    if (stop_.load(std::memory_order_acquire) || cam_seq_ == 0 || cam_seq_ == after_seq || cam_data_.size() <= 4)
+      return false;
     out_seq = cam_seq_;
     out_w = cam_w_;
     out_h = cam_h_;
@@ -247,24 +241,21 @@ private:
       std::lock_guard<std::mutex> lk(imu_mu_);
       if (imu_buf_.size() >= 2000) imu_buf_.pop_front();
       imu_buf_.push_back({stamp, gx, gy, gz, ax, ay, az});
-      if (bias_count_ < 2500) {
-        double vx = vel_x_.load(std::memory_order_relaxed);
-        double vy = vel_y_.load(std::memory_order_relaxed);
-        double vz = vel_z_.load(std::memory_order_relaxed);
-        double v2 = vx * vx + vy * vy + vz * vz;
-        double g2 = gx * gx + gy * gy + gz * gz;
-        double a_norm = std::sqrt(ax * ax + ay * ay + az * az);
-        if (v2 < 0.0225 && g2 < 0.0025 && std::abs(a_norm - 9.81) < 0.35) {
-          bias_sum_[0] += gx;
-          bias_sum_[1] += gy;
-          bias_sum_[2] += gz;
-          ++bias_count_;
-          if (bias_count_ >= 250) {
-            double inv = 1.0 / static_cast<double>(bias_count_);
-            gyro_bias_[0] = bias_sum_[0] * inv;
-            gyro_bias_[1] = bias_sum_[1] * inv;
-            gyro_bias_[2] = bias_sum_[2] * inv;
-          }
+      double vx = vel_x_.load(std::memory_order_relaxed);
+      double vy = vel_y_.load(std::memory_order_relaxed);
+      double vz = vel_z_.load(std::memory_order_relaxed);
+      double v2 = vx * vx + vy * vy + vz * vz;
+      double g2 = gx * gx + gy * gy + gz * gz;
+      double a_norm = std::sqrt(ax * ax + ay * ay + az * az);
+      if (bias_count_ < 2500 && v2 < 0.0225 && g2 < 0.0025 && std::abs(a_norm - 9.81) < 0.35) {
+        bias_sum_[0] += gx;
+        bias_sum_[1] += gy;
+        bias_sum_[2] += gz;
+        if (++bias_count_ >= 250) {
+          double inv = 1.0 / static_cast<double>(bias_count_);
+          gyro_bias_[0] = bias_sum_[0] * inv;
+          gyro_bias_[1] = bias_sum_[1] * inv;
+          gyro_bias_[2] = bias_sum_[2] * inv;
         }
       }
     }
