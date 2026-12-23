@@ -1527,7 +1527,7 @@ int main(int argc, char **argv) {
 
   ironlark::mav::MavlinkPilot pilot(mav_endpoint, run_dir / "telemetry.jsonl", run_dir / "flight-state.json", 0.09,
                                     &g_shutdown);
-  ironlark::nav::NativePerception perception(pilot, shm_name, gcs_port > 0, run_dir / "lidar-progress");
+  ironlark::nav::NativePerception perception(pilot, shm_name, gcs_port > 0);
   MissionExecutive exec_mgr(pilot, perception, brief);
 
   std::unique_ptr<ironlark::gcs::GcsServer> gcs_server;

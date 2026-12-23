@@ -121,10 +121,13 @@ struct alignas(4096) ShmHeader {
   std::atomic<uint32_t> waiters;
   uint32_t pad1_[9];
 
-  // Cache line 2: backpressure wakeup futex (readers -> writer)
+  // Cache line 2: backpressure wakeup futex (readers -> writer) + LiDAR scan-done futex (autonomy -> observer)
   alignas(64) std::atomic<uint32_t> space_seq;
   std::atomic<uint32_t> writer_waiting;
-  uint32_t pad2_[14];
+  std::atomic<int64_t> lidar_done_ms;     // last completed LiDAR scan timestamp (ms), -1 until first scan
+  std::atomic<uint32_t> lidar_done_seq;
+  std::atomic<uint32_t> lidar_done_waiters;
+  uint32_t pad2_[10];
 
   // Cache lines 3..6: up to 4 concurrent readers
   ShmReaderSlot readers[kShmMaxReaders];
@@ -189,6 +192,7 @@ public:
     hdr_->version = kShmVersion;
     hdr_->ring_bytes = static_cast<uint32_t>(kShmRingBytes);
     hdr_->writer_pid = ::getpid();
+    hdr_->lidar_done_ms.store(-1, std::memory_order_relaxed);
     hdr_->meta = meta;
     hdr_->magic.store(kShmMagic, std::memory_order_release);
   }
@@ -420,6 +424,16 @@ public:
   }
 
   const ShmStaticMeta &meta() const { return hdr_->meta; }
+  ShmHeader *header() const { return hdr_; }
+
+  void notify_lidar_done(int64_t stamp_ms) {
+    if (!hdr_) return;
+    hdr_->lidar_done_ms.store(stamp_ms, std::memory_order_release);
+    hdr_->lidar_done_seq.fetch_add(1, std::memory_order_release);
+    if (hdr_->lidar_done_waiters.load(std::memory_order_acquire) > 0) {
+      futex_wake_all(&hdr_->lidar_done_seq);
+    }
+  }
 
   enum class ReadStatus { Ok, Timeout, Eof, Error };
 

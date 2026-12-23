@@ -9,13 +9,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -65,7 +63,6 @@ public:
 
   explicit LidarInertialOdometry(Vec3 initial_pos = {0.0, 0.0, 0.09})
       : p(initial_pos), R(kernels::mat3_eye()), last_kf_p_(initial_pos), last_kf_R_(kernels::mat3_eye()) {
-    submap_.reserve(4096);
     scan_buf_.resize(10004 * 3);
   }
 
@@ -148,12 +145,71 @@ public:
     return healthy;
   }
 
-  size_t submap_size() const { return submap_.size(); }
+  size_t submap_size() const { return submap_.size; }
 
 private:
   struct SubmapCell {
+    int64_t key;
     double sx, sy, sz;
+    double nx, ny, nz;
     int count;
+    uint8_t occupied;
+    uint8_t planar;
+    uint8_t norm_valid;
+  };
+
+  struct SubmapTable {
+    std::vector<SubmapCell> slots;
+    size_t size = 0;
+
+    explicit SubmapTable(size_t cap = 8192) : slots(cap) {
+      for (auto &s : slots) s.occupied = 0;
+    }
+
+    static inline uint32_t hash_k(int64_t key, uint32_t mask) {
+      return static_cast<uint32_t>((static_cast<uint64_t>(key) * 0x9E3779B97F4A7C15ULL) >> 48) & mask;
+    }
+
+    void rehash(size_t new_cap) {
+      std::vector<SubmapCell> next(new_cap);
+      for (auto &s : next) s.occupied = 0;
+      const uint32_t mask = static_cast<uint32_t>(new_cap - 1);
+      for (const auto &c : slots) {
+        if (!c.occupied) continue;
+        uint32_t i = hash_k(c.key, mask);
+        while (next[i].occupied) i = (i + 1) & mask;
+        next[i] = c;
+      }
+      slots.swap(next);
+    }
+
+    SubmapCell *find(int64_t key) {
+      const uint32_t mask = static_cast<uint32_t>(slots.size() - 1);
+      uint32_t i = hash_k(key, mask);
+      while (slots[i].occupied) {
+        if (slots[i].key == key) return &slots[i];
+        i = (i + 1) & mask;
+      }
+      return nullptr;
+    }
+
+    SubmapCell *insert_or_find(int64_t key, bool &inserted) {
+      if ((size + 1) * 10 >= slots.size() * 7) rehash(slots.size() * 2);
+      const uint32_t mask = static_cast<uint32_t>(slots.size() - 1);
+      uint32_t i = hash_k(key, mask);
+      while (slots[i].occupied) {
+        if (slots[i].key == key) {
+          inserted = false;
+          return &slots[i];
+        }
+        i = (i + 1) & mask;
+      }
+      inserted = true;
+      ++size;
+      slots[i].key = key;
+      slots[i].occupied = 1;
+      return &slots[i];
+    }
   };
 
   static int64_t pack_key(int64_t gx, int64_t gy, int64_t gz) {
@@ -162,6 +218,7 @@ private:
 
   void insert_submap_body(const double *scan_body, int n_scan, const Mat3 &R_cur, const Vec3 &p_cur) {
     const double inv_v = 1.0 / map_voxel;
+    changed_cells_.clear();
     for (int i = 0; i < n_scan; ++i) {
       double bx = scan_body[i * 3 + 0], by = scan_body[i * 3 + 1], bz = scan_body[i * 3 + 2];
       double wx = R_cur[0] * bx + R_cur[1] * by + R_cur[2] * bz + p_cur[0];
@@ -171,49 +228,111 @@ private:
       int64_t gy = static_cast<int64_t>(std::floor(wy * inv_v));
       int64_t gz = static_cast<int64_t>(std::floor(wz * inv_v));
       int64_t key = pack_key(gx, gy, gz);
-      auto it = submap_.find(key);
-      if (it == submap_.end()) {
-        submap_.emplace(key, SubmapCell{wx, wy, wz, 1});
-      } else if (it->second.count < 16) {
-        it->second.sx += wx;
-        it->second.sy += wy;
-        it->second.sz += wz;
-        it->second.count += 1;
+      bool inserted = false;
+      SubmapCell *cell = submap_.insert_or_find(key, inserted);
+      if (inserted) {
+        cell->sx = wx;
+        cell->sy = wy;
+        cell->sz = wz;
+        cell->nx = cell->ny = cell->nz = 0.0;
+        cell->count = 1;
+        cell->planar = 0;
+        cell->norm_valid = 0;
+        changed_cells_.push_back({gx, gy, gz});
+      } else if (cell->count < 16) {
+        cell->sx += wx;
+        cell->sy += wy;
+        cell->sz += wz;
+        cell->count += 1;
+        cell->norm_valid = 0;
+        changed_cells_.push_back({gx, gy, gz});
       }
     }
 
-    map_pts_.clear();
-    map_pts_.reserve(submap_.size() * 3);
-    const bool prune = submap_.size() > 2800;
-    const double r2_lim = submap_radius * submap_radius;
-    for (auto it = submap_.begin(); it != submap_.end();) {
-      double inv_c = 1.0 / static_cast<double>(it->second.count);
-      double cx = it->second.sx * inv_c;
-      double cy = it->second.sy * inv_c;
-      double cz = it->second.sz * inv_c;
-      if (prune) {
-        double dx = cx - p[0], dy = cy - p[1], dz = cz - p[2];
-        if (dx * dx + dy * dy + dz * dz > r2_lim) {
-          it = submap_.erase(it);
-          continue;
-        }
+    // Prune distant cells cleanly via compact rebuild when over budget.
+    if (submap_.size > 2800) {
+      const double r2_lim = submap_radius * submap_radius;
+      std::vector<SubmapCell> kept;
+      kept.reserve(submap_.size);
+      for (const auto &c : submap_.slots) {
+        if (!c.occupied) continue;
+        double inv_c = 1.0 / static_cast<double>(c.count);
+        double dx = c.sx * inv_c - p[0], dy = c.sy * inv_c - p[1], dz = c.sz * inv_c - p[2];
+        if (dx * dx + dy * dy + dz * dz <= r2_lim) kept.push_back(c);
       }
-      map_pts_.push_back(cx);
-      map_pts_.push_back(cy);
-      map_pts_.push_back(cz);
-      ++it;
+      for (auto &s : submap_.slots) s.occupied = 0;
+      submap_.size = 0;
+      const uint32_t mask = static_cast<uint32_t>(submap_.slots.size() - 1);
+      for (const auto &c : kept) {
+        uint32_t i = SubmapTable::hash_k(c.key, mask);
+        while (submap_.slots[i].occupied) i = (i + 1) & mask;
+        submap_.slots[i] = c;
+        ++submap_.size;
+      }
+    }
+
+    // Invalidate cached normals for modified cells and their +/-2 voxel neighborhood (~1.0 m).
+    for (const auto &c : changed_cells_) {
+      for (int64_t dx = -2; dx <= 2; ++dx)
+        for (int64_t dy = -2; dy <= 2; ++dy)
+          for (int64_t dz = -2; dz <= 2; ++dz) {
+            if (SubmapCell *nb = submap_.find(pack_key(c[0] + dx, c[1] + dy, c[2] + dz))) nb->norm_valid = 0;
+          }
+    }
+
+    map_pts_.clear();
+    map_slots_.clear();
+    map_normals_.clear();
+    map_planar_.clear();
+    map_valid_.clear();
+    const size_t sz = submap_.size;
+    map_pts_.reserve(sz * 3);
+    map_slots_.reserve(sz);
+    map_normals_.reserve(sz * 3);
+    map_planar_.reserve(sz);
+    map_valid_.reserve(sz);
+    for (uint32_t si = 0; si < submap_.slots.size(); ++si) {
+      const auto &c = submap_.slots[si];
+      if (!c.occupied) continue;
+      double inv_c = 1.0 / static_cast<double>(c.count);
+      map_pts_.push_back(c.sx * inv_c);
+      map_pts_.push_back(c.sy * inv_c);
+      map_pts_.push_back(c.sz * inv_c);
+      map_slots_.push_back(si);
+      map_normals_.push_back(c.nx);
+      map_normals_.push_back(c.ny);
+      map_normals_.push_back(c.nz);
+      map_planar_.push_back(c.planar);
+      map_valid_.push_back(c.norm_valid);
     }
     map_dirty_ = true;
   }
 
   void rebuild_tree_if_dirty() {
     if (!map_dirty_) return;
-    tree_.build(map_pts_.data(), static_cast<int>(map_pts_.size() / 3));
+    const int n = static_cast<int>(map_pts_.size() / 3);
+    tree_.build_incremental(map_pts_.data(), n, map_normals_.data(), map_planar_.data(), map_valid_.data());
+    // Write back freshly computed normals directly by slot index (O(1), zero hash probes).
+    for (int i = 0; i < n; ++i) {
+      if (!map_valid_[i]) {
+        auto &cell = submap_.slots[map_slots_[i]];
+        cell.nx = tree_.normals[static_cast<size_t>(i) * 3 + 0];
+        cell.ny = tree_.normals[static_cast<size_t>(i) * 3 + 1];
+        cell.nz = tree_.normals[static_cast<size_t>(i) * 3 + 2];
+        cell.planar = tree_.planar[i];
+        cell.norm_valid = 1;
+      }
+    }
     map_dirty_ = false;
   }
 
-  std::unordered_map<int64_t, SubmapCell> submap_;
+  SubmapTable submap_;
+  std::vector<std::array<int64_t, 3>> changed_cells_;
   std::vector<double> map_pts_;
+  std::vector<uint32_t> map_slots_;
+  std::vector<double> map_normals_;
+  std::vector<uint8_t> map_planar_;
+  std::vector<uint8_t> map_valid_;
   std::vector<double> scan_buf_;
   kernels::LioTree tree_;
   bool map_dirty_ = true;
@@ -508,11 +627,9 @@ struct CameraFrame {
 
 class NativePerception {
 public:
-  NativePerception(mav::MavlinkPilot &pilot, const std::string &shm_name, bool capture_camera,
-                   std::filesystem::path scan_progress)
+  NativePerception(mav::MavlinkPilot &pilot, const std::string &shm_name, bool capture_camera)
       : pilot_(pilot),
         capture_camera_(capture_camera),
-        scan_progress_(std::move(scan_progress)),
         lio_({0.0, 0.0, pilot.pad_z()}),
         shm_(shm_name, capture_camera) {
     latest_.p = lio_.p;
@@ -717,18 +834,7 @@ private:
         }
       }
 
-      if (!scan_progress_.empty()) {
-        auto tmp = scan_progress_;
-        tmp.replace_extension(".tmp");
-        FILE *fp = std::fopen(tmp.c_str(), "wb");
-        if (fp) {
-          std::fprintf(fp, "%lld", static_cast<long long>(std::llround(stamp * 1000.0)));
-          std::fclose(fp);
-          std::rename(tmp.c_str(), scan_progress_.c_str());
-        } else {
-          scan_progress_.clear();
-        }
-      }
+      shm_.notify_lidar_done(static_cast<int64_t>(std::llround(stamp * 1000.0)));
       {
         std::function<void()> cb;
         {
@@ -742,7 +848,6 @@ private:
 
   mav::MavlinkPilot &pilot_;
   bool capture_camera_ = false;
-  std::filesystem::path scan_progress_;
 
   mutable std::mutex lio_mu_;
   LidarInertialOdometry lio_;

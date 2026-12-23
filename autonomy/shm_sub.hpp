@@ -61,6 +61,16 @@ public:
 
   double last_imu_stamp() const { return last_imu_stamp_.load(std::memory_order_acquire); }
 
+  void notify_lidar_done(int64_t stamp_ms) {
+    if (auto *hdr = shm_hdr_.load(std::memory_order_acquire)) {
+      hdr->lidar_done_ms.store(stamp_ms, std::memory_order_release);
+      hdr->lidar_done_seq.fetch_add(1, std::memory_order_release);
+      if (hdr->lidar_done_waiters.load(std::memory_order_acquire) > 0) {
+        ironlark::futex_wake_all(&hdr->lidar_done_seq);
+      }
+    }
+  }
+
   void get_lidar_tf(double t_out[3], double q_out[4]) const {
     std::lock_guard<std::mutex> lk(tf_mu_);
     std::memcpy(t_out, lidar_t_, 3 * sizeof(double));
@@ -185,6 +195,7 @@ private:
       std::memcpy(lidar_q_, m.lidar_q, sizeof(lidar_q_));
       lidar_rot_ident_ = (lidar_q_[0] == 0.0 && lidar_q_[1] == 0.0 && lidar_q_[2] == 0.0 && lidar_q_[3] == 1.0);
     }
+    shm_hdr_.store(reader.header(), std::memory_order_release);
 
     std::vector<uint8_t> scratch;
     scratch.reserve(256 * 1024);
@@ -227,6 +238,7 @@ private:
         break;
       }
     }
+    shm_hdr_.store(nullptr, std::memory_order_release);
     reader.detach();
   }
 
@@ -328,6 +340,7 @@ private:
   std::string shm_name_;
   bool capture_camera_ = false;
   std::atomic<bool> stop_{false};
+  std::atomic<ironlark::ShmHeader *> shm_hdr_{nullptr};
   std::thread reader_thread_;
 
   mutable std::mutex tf_mu_;

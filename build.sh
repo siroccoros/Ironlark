@@ -28,34 +28,37 @@ if command -v ld.lld >/dev/null 2>&1 && "$CXX" --version 2>&1 | grep -qi clang; 
 fi
 
 t0=$(date +%s%N)
+BUILD_TMP="$(mktemp -d)"
+trap 'rm -rf "$BUILD_TMP"' EXIT
+JOBS="$(nproc 2>/dev/null || echo 4)"
 pids=()
+active=0
 
 run_bg() {
+  while [ "$active" -ge "$JOBS" ]; do
+    wait -n || fail=1
+    active=$((active - 1))
+  done
   "$@" &
   pids+=($!)
+  active=$((active + 1))
 }
 
-# 1. Native bag recorder/replayer/verifier
-run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -pthread "${LINK[@]}" \
-  "$ROOT/tools/ilbag.cpp" -o "$ROOT/tools/ilbag" -lzstd -lrt -pthread
-
-# 2. Pure C++20 autonomy executable (zero Python, zero NumPy, zero ctypes)
-run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -pthread "${LINK[@]}" \
-  -I"$ROOT/autonomy" -I"$ROOT/sensing" -I"$ROOT/controllers" \
-  "$ROOT/autonomy/autonomy_main.cpp" -o "$ROOT/autonomy/ironlark-autonomy" -lm -lrt -pthread
-
-# 3. Zero-fork in-process Webots plugins + standalone controller fallbacks
+fail=0
 WB_INC=(-I"$WEBOTS_HOME/include/controller/c" -I"$ROOT/sensing")
 WB_LIB=(-L"$WEBOTS_HOME/lib/controller" -lController -lm)
 PLUGIN_LINK=(-Wl,--version-script="$ROOT/controllers/wbplugin.ver")
 
-run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -fPIC -shared -pthread -DIRONLARK_INPROC_PLUGIN "${LINK[@]}" "${PLUGIN_LINK[@]}" "${WB_INC[@]}" \
-  "$ROOT/controllers/flight_bridge/flight_bridge.cpp" \
-  -o "$ROOT/controllers/flight_bridge/flight_bridge.wbplugin.so" -lm -lpthread -lrt -ldl
+# Schedule longest compile units first (LPT) capped at nproc to avoid oversubscription thrash.
+if [ -f "$ROOT/tools/gate.cpp" ]; then
+  run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -pthread \
+    -I"$ROOT/autonomy" -I"$ROOT/sensing" -I"$ROOT/controllers" \
+    -c "$ROOT/tools/gate.cpp" -o "$BUILD_TMP/gate.o"
+fi
 
-run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -pthread "${LINK[@]}" "${WB_INC[@]}" \
-  "$ROOT/controllers/flight_bridge/flight_bridge.cpp" \
-  -o "$ROOT/controllers/flight_bridge/flight_bridge" "${WB_LIB[@]}" -lpthread -lrt
+run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -pthread \
+  -I"$ROOT/autonomy" -I"$ROOT/sensing" -I"$ROOT/controllers" \
+  -c "$ROOT/autonomy/autonomy_main.cpp" -o "$BUILD_TMP/autonomy_main.o"
 
 run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -fPIC -shared -DIRONLARK_INPROC_PLUGIN "${LINK[@]}" "${PLUGIN_LINK[@]}" "${WB_INC[@]}" \
   "$ROOT/controllers/flight_observer/flight_observer.cpp" \
@@ -65,14 +68,20 @@ run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" "${LINK[@]}" "${WB_INC[@]}" \
   "$ROOT/controllers/flight_observer/flight_observer.cpp" \
   -o "$ROOT/controllers/flight_observer/flight_observer" "${WB_LIB[@]}"
 
-# 4. C++20 zero-regression gate binary (if present)
-if [ -f "$ROOT/tools/gate.cpp" ]; then
-  run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -pthread "${LINK[@]}" \
-    -I"$ROOT/autonomy" -I"$ROOT/sensing" -I"$ROOT/controllers" \
-    "$ROOT/tools/gate.cpp" -o "$ROOT/tools/ironlark-gate" -lm -lrt -pthread -ldl
-fi
+run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -fPIC -shared -pthread -DIRONLARK_INPROC_PLUGIN "${LINK[@]}" "${PLUGIN_LINK[@]}" "${WB_INC[@]}" \
+  "$ROOT/controllers/flight_bridge/flight_bridge.cpp" \
+  -o "$ROOT/controllers/flight_bridge/flight_bridge.wbplugin.so" -lm -lpthread -lrt -ldl
 
-fail=0
+run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -pthread "${LINK[@]}" "${WB_INC[@]}" \
+  "$ROOT/controllers/flight_bridge/flight_bridge.cpp" \
+  -o "$ROOT/controllers/flight_bridge/flight_bridge" "${WB_LIB[@]}" -lpthread -lrt
+
+run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -I"$ROOT/autonomy" \
+  -c "$ROOT/autonomy/math_kernels.cpp" -o "$BUILD_TMP/math_kernels.o"
+
+run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -pthread "${LINK[@]}" \
+  "$ROOT/tools/ilbag.cpp" -o "$ROOT/tools/ilbag" -lzstd -lrt -pthread
+
 for pid in "${pids[@]}"; do
   wait "$pid" || fail=1
 done
@@ -81,6 +90,26 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
+# Parallel link for autonomy + gate using shared math_kernels.o
+lpids=()
+"$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -pthread "${LINK[@]}" \
+  "$BUILD_TMP/autonomy_main.o" "$BUILD_TMP/math_kernels.o" \
+  -o "$ROOT/autonomy/ironlark-autonomy" -lm -lrt -pthread &
+lpids+=($!)
+if [ -f "$BUILD_TMP/gate.o" ]; then
+  "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -pthread "${LINK[@]}" \
+    "$BUILD_TMP/gate.o" "$BUILD_TMP/math_kernels.o" \
+    -o "$ROOT/tools/ironlark-gate" -lm -lrt -pthread -ldl &
+  lpids+=($!)
+fi
+for pid in "${lpids[@]}"; do
+  wait "$pid" || fail=1
+done
+if [ "$fail" -ne 0 ]; then
+  echo "build.sh: LINK FAILED" >&2
+  exit 1
+fi
+
 t1=$(date +%s%N)
 ms=$(( (t1 - t0) / 1000000 ))
-echo "build.sh: built ${#pids[@]} targets in ${ms} ms ($CXX)"
+echo "build.sh: built 7 targets in ${ms} ms ($CXX)"
