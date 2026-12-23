@@ -684,7 +684,7 @@ public:
   void wait(int64_t stamp_ms) {
     if (!ensure_attached()) return;
     int64_t seen = hdr_->lidar_done_ms.load(std::memory_order_acquire);
-    if (seen != stamp_ms - 100) return;
+    if (seen < 0 || seen >= stamp_ms) return;
     double start = mono_now();
     for (;;) {
       double elapsed = mono_now() - start;
@@ -692,12 +692,12 @@ public:
       uint32_t seq = hdr_->lidar_done_seq.load(std::memory_order_acquire);
       hdr_->lidar_done_waiters.fetch_add(1, std::memory_order_acq_rel);
       int64_t cur = hdr_->lidar_done_ms.load(std::memory_order_acquire);
-      if (cur == seen) {
+      if (cur < stamp_ms) {
         int rem_ms = std::max(1, static_cast<int>((0.20 - elapsed) * 1000.0));
         ironlark::futex_wait(&hdr_->lidar_done_seq, seq, rem_ms);
       }
       hdr_->lidar_done_waiters.fetch_sub(1, std::memory_order_acq_rel);
-      if (hdr_->lidar_done_ms.load(std::memory_order_acquire) != seen) break;
+      if (hdr_->lidar_done_ms.load(std::memory_order_acquire) >= stamp_ms) break;
     }
     seconds += mono_now() - start;
     waits += 1;
