@@ -407,14 +407,14 @@ inline Geometry geometry(const std::vector<Vec3> &ctrl) {
 class MapView {
 public:
   std::shared_ptr<const nav::OccupancyMap> map;
-  std::pair<double, double> band{1.5, 3.25};
+  std::pair<double, double> band{1.0, 3.25};
 
-  explicit MapView(nav::OccupancyMap m, std::pair<double, double> b = {1.5, 3.25})
+  explicit MapView(nav::OccupancyMap m, std::pair<double, double> b = {1.0, 3.25})
       : map(std::make_shared<const nav::OccupancyMap>(std::move(m))), band(b) {
     map->inflated_obstacles();  // ensure inflated cache is built once
   }
 
-  explicit MapView(std::shared_ptr<const nav::OccupancyMap> m, std::pair<double, double> b = {1.5, 3.25})
+  explicit MapView(std::shared_ptr<const nav::OccupancyMap> m, std::pair<double, double> b = {1.0, 3.25})
       : map(std::move(m)), band(b) {
     if (map) map->inflated_obstacles();
   }

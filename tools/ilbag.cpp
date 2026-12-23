@@ -75,8 +75,8 @@ int cmd_record(const std::string &shm_name, const fs::path &bag_dir) {
   }
 
   ZSTD_CCtx *cctx = ZSTD_createCCtx();
-  ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 1);
-  ZSTD_CCtx_setParameter(cctx, ZSTD_c_nbWorkers, 2);
+  ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, -1);
+  ZSTD_CCtx_setParameter(cctx, ZSTD_c_nbWorkers, 4);
 
   std::vector<uint8_t> in_buf;
   in_buf.reserve(4 * 1024 * 1024);

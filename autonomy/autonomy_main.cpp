@@ -891,10 +891,14 @@ public:
       }
       if (!target) break;
 
+      double rem_budget = budget_s - ((pilot_.has_sim_time() ? pilot_.sim_time() : 0.0) - start_sim);
+      if (frontiers_visited_.load(std::memory_order_relaxed) > 0 && rem_budget < 8.0) break;
+      double leg_timeout = std::clamp(rem_budget, 8.0, 28.0);
+
       char det[64];
       std::snprintf(det, sizeof(det), "(%.1f, %.1f, %.1f)", (*target)[0], (*target)[1], (*target)[2]);
       set_phase("EXPLORE_FRONTIER", det);
-      NavStatus status = fly_to_goal(*target, target_allow_unk, 1.3, 28.0, std::nullopt, true, true, 3.6,
+      NavStatus status = fly_to_goal(*target, target_allow_unk, 1.3, leg_timeout, std::nullopt, true, true, 3.6,
                                      std::nullopt, target_relaxed);
       if (status == NavStatus::Preempted) return NavStatus::Preempted;
       visited.push_back(*target);
@@ -1527,7 +1531,7 @@ int main(int argc, char **argv) {
 
   ironlark::mav::MavlinkPilot pilot(mav_endpoint, run_dir / "telemetry.jsonl", run_dir / "flight-state.json", 0.09,
                                     &g_shutdown);
-  ironlark::nav::NativePerception perception(pilot, shm_name, gcs_port > 0, run_dir / "lidar-progress");
+  ironlark::nav::NativePerception perception(pilot, shm_name, gcs_port > 0);
   MissionExecutive exec_mgr(pilot, perception, brief);
 
   std::unique_ptr<ironlark::gcs::GcsServer> gcs_server;

@@ -46,6 +46,7 @@ enum WbSimulationMode {
 #endif
 
 #include "../../autonomy/json_mini.hpp"
+#include "../../sensing/shm_bus.hpp"
 #include "../../sensing/mavlink_crc.hpp"
 
 #ifdef IRONLARK_INPROC_PLUGIN
@@ -673,35 +674,67 @@ void sleep_until_mono(double target_s) {
 
 class ScanPacer {
 public:
-  explicit ScanPacer(std::string path) : path_(std::move(path)) {}
+  explicit ScanPacer(std::string shm_name)
+      : shm_name_(shm_name.empty() ? std::string() : ironlark::normalize_shm_name(shm_name)) {}
+  ~ScanPacer() { detach(); }
+
   int waits = 0;
   double seconds = 0.0;
 
   void wait(int64_t stamp_ms) {
-    int64_t seen = 0;
-    if (!read_i64(seen) || seen != stamp_ms - 100) return;
+    if (!ensure_attached()) return;
+    int64_t seen = hdr_->lidar_done_ms.load(std::memory_order_acquire);
+    if (seen < 0 || seen >= stamp_ms) return;
     double start = mono_now();
-    while (mono_now() - start < 0.20) {
-      struct timespec req{0, 2000000L};  // 2 ms
-      nanosleep(&req, nullptr);
-      int64_t cur = seen;
-      if (read_i64(cur) && cur != seen) break;
+    for (;;) {
+      double elapsed = mono_now() - start;
+      if (elapsed >= 0.20) break;
+      uint32_t seq = hdr_->lidar_done_seq.load(std::memory_order_acquire);
+      hdr_->lidar_done_waiters.fetch_add(1, std::memory_order_acq_rel);
+      int64_t cur = hdr_->lidar_done_ms.load(std::memory_order_acquire);
+      if (cur < stamp_ms) {
+        int rem_ms = std::max(1, static_cast<int>((0.20 - elapsed) * 1000.0));
+        ironlark::futex_wait(&hdr_->lidar_done_seq, seq, rem_ms);
+      }
+      hdr_->lidar_done_waiters.fetch_sub(1, std::memory_order_acq_rel);
+      if (hdr_->lidar_done_ms.load(std::memory_order_acquire) >= stamp_ms) break;
     }
     seconds += mono_now() - start;
     waits += 1;
   }
 
 private:
-  bool read_i64(int64_t &out) const {
-    FILE *f = std::fopen(path_.c_str(), "rb");
-    if (!f) return false;
-    long long v = 0;
-    bool ok = (std::fscanf(f, "%lld", &v) == 1);
-    std::fclose(f);
-    if (ok) out = v;
-    return ok;
+  bool ensure_attached() {
+    if (hdr_) return true;
+    if (shm_name_.empty()) return false;
+    int fd = ::shm_open(shm_name_.c_str(), O_RDWR, 0600);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || static_cast<size_t>(st.st_size) < ironlark::kShmHeaderBytes) {
+      ::close(fd);
+      return false;
+    }
+    void *p = ::mmap(nullptr, ironlark::kShmHeaderBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (p == MAP_FAILED) return false;
+    auto *h = reinterpret_cast<ironlark::ShmHeader *>(p);
+    if (h->magic.load(std::memory_order_acquire) != ironlark::kShmMagic) {
+      ::munmap(p, ironlark::kShmHeaderBytes);
+      return false;
+    }
+    hdr_ = h;
+    return true;
   }
-  std::string path_;
+
+  void detach() {
+    if (hdr_) {
+      ::munmap(hdr_, ironlark::kShmHeaderBytes);
+      hdr_ = nullptr;
+    }
+  }
+
+  std::string shm_name_;
+  ironlark::ShmHeader *hdr_ = nullptr;
 };
 
 class RealTimePacer {
@@ -1344,7 +1377,8 @@ public:
     frame_fps_ = fps_field_ ? wb_supervisor_field_get_sf_float(fps_field_) : 60.0;
 
     pacer_ = std::make_unique<RealTimePacer>(active_step_ms_ / 1000.0);
-    scans_ = std::make_unique<ScanPacer>((run_ / "lidar-progress").string());
+    const char *shm_env = std::getenv("IRONLARK_SHM");
+    scans_ = std::make_unique<ScanPacer>(shm_env ? std::string(shm_env) : std::string());
     const char *movie_env = std::getenv("IRONLARK_MOVIE");
     movie_path_ = (movie_env && *movie_env) ? std::string(movie_env) : std::string();
     movie_state_ = movie_path_.empty() ? MovieOff : MovieIdle;

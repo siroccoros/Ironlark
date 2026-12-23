@@ -509,6 +509,8 @@ public:
     }
     int reuse = 1;
     ::setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct timeval rcv_tv{0, 20000};  // 20 ms receive timeout for lockstep retry
+    ::setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
     struct sockaddr_in bind_addr{};
     bind_addr.sin_family = AF_INET;
     bind_addr.sin_addr.s_addr = INADDR_ANY;
@@ -584,22 +586,25 @@ public:
     int idle_ticks = 0;
     while (!got_cmd) {
       if (wb_.should_stop()) return -1;
-      int pr = ::poll(&pfd, 1, 20);
-      if (pr < 0) {
-        if (wb_.should_stop()) return -1;
-        continue;
-      }
-      if (pr == 0) {
-        if (++idle_ticks >= 50) {
-          idle_ticks = 0;
-          send_fdm();
+      ssize_t n = ::recv(sock_, rxbuf, sizeof(rxbuf), 0);
+      if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          if (++idle_ticks >= 50) {
+            idle_ticks = 0;
+            send_fdm();
+          }
         }
         continue;
       }
+      if (static_cast<size_t>(n) >= sizeof(cmd)) {
+        std::memcpy(cmd, rxbuf, sizeof(cmd));
+        got_cmd = true;
+      }
+      // Drain any queued newer servo packet without blocking
       for (;;) {
-        ssize_t n = ::recv(sock_, rxbuf, sizeof(rxbuf), MSG_DONTWAIT);
-        if (n < 0) break;
-        if (static_cast<size_t>(n) >= sizeof(cmd)) {
+        ssize_t n2 = ::recv(sock_, rxbuf, sizeof(rxbuf), MSG_DONTWAIT);
+        if (n2 < 0) break;
+        if (static_cast<size_t>(n2) >= sizeof(cmd)) {
           std::memcpy(cmd, rxbuf, sizeof(cmd));
           got_cmd = true;
         }
