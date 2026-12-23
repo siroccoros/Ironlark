@@ -128,7 +128,8 @@ public:
                   R[8] * last_kf_R_[8];
       double rot_cos = std::clamp((tr - 1.0) * 0.5, -1.0, 1.0);
       double turned_deg = std::acos(rot_cos) * (180.0 / kernels::kPi);
-      if (moved > 0.65 || turned_deg > 8.0 || (scan_count < 20 && scan_count % 5 == 0)) {
+      if (moved > 0.65 || std::abs(p[2] - last_kf_p_[2]) > 0.25 || turned_deg > 8.0 ||
+          (scan_count < 20 && scan_count % 5 == 0)) {
         insert_submap_body(scan_buf_.data(), n_scan, R, p);
         last_kf_p_ = p;
         last_kf_R_ = R;

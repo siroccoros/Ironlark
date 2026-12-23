@@ -804,10 +804,12 @@ public:
       size_t top_n = std::min<size_t>(8, cands.size());
       scored.reserve(top_n);
       for (size_t rank = 0; rank < top_n; ++rank) {
-        double dx = cands[rank][0] - pos[0], dy = cands[rank][1] - pos[1];
+        Vec3 c = cands[rank];
+        c[2] = std::clamp(c[2], PLAN_Z_LEVEL.first + 0.1, PLAN_Z_LEVEL.second - 0.1);
+        double dx = c[0] - pos[0], dy = c[1] - pos[1];
         double dn = std::hypot(dx, dy);
         double align = (v_spd > 0.35 && dn > 0.5) ? ((vx * dx + vy * dy) / (v_spd * dn)) : 0.0;
-        scored.emplace_back(static_cast<double>(rank) - 0.8 * align, cands[rank]);
+        scored.emplace_back(static_cast<double>(rank) - 0.8 * align, c);
       }
       std::sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
 
@@ -890,7 +892,7 @@ public:
       if (!target) break;
 
       double eff_budget =
-          frontiers_visited_.load(std::memory_order_relaxed) > 0 ? std::min(budget_s, 38.0) : budget_s;
+          frontiers_visited_.load(std::memory_order_relaxed) > 0 ? std::min(budget_s, 25.0) : budget_s;
       double rem_budget = eff_budget - ((pilot_.has_sim_time() ? pilot_.sim_time() : 0.0) - start_sim);
       if (frontiers_visited_.load(std::memory_order_relaxed) > 0 && rem_budget < 8.0) break;
       double leg_timeout = std::clamp(rem_budget, 8.0, 28.0);
@@ -1271,7 +1273,7 @@ private:
       path = ironlark::nav::plan_path(*view.map, start_p, goal, PLAN_Z, true, 1.35, 4500);
     }
     bool can_relax = (!abort_if_blocked) || allow_relaxed;
-    if (!can_relax || (!path.empty() && (abort_if_blocked || path_length(path) <= 28.0))) return path;
+    if (!can_relax || (!path.empty() && (abort_if_blocked || path_length(path) <= 22.0))) return path;
 
     map_buf.relaxed_into(relaxed_buf);
     relaxed_buf.inflated_obstacles();
@@ -1289,7 +1291,7 @@ private:
     } else {
       double full_len = path_length(path);
       double rel_len = path_length(r_path);
-      accept_relaxed = (rel_len * 1.8 < full_len && full_len - rel_len > 12.0 && path_min_clearance(view, r_path) >= 1.20);
+      accept_relaxed = (rel_len * 1.8 < full_len && full_len - rel_len > 12.0 && path_min_clearance(view, r_path) >= 1.15);
     }
     if (accept_relaxed) {
       plan_view = &r_view;

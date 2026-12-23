@@ -1299,7 +1299,7 @@ int lio_voxel_downsample(const double *pts, int n_pts, double min_range, double 
   for (int i = 0; i < count; ++i) {
     double x = kept[i * 3 + 0], y = kept[i * 3 + 1], z = kept[i * 3 + 2];
     double za = R_prior[6] * x + R_prior[7] * y + R_prior[8] * z + pz;
-    if (za > 0.3)
+    if (za > 0.55)
       above.push_back(i);
     else
       ground.push_back(i);

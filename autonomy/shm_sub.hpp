@@ -23,7 +23,7 @@ namespace ironlark::shm {
 struct ImuSample {
   double stamp;
   double gx, gy, gz;
-  double ax, ay, az;
+  double gbx, gby, gbz;
 };
 
 inline void rotate_vec_quat(const double q[4], double vx, double vy, double vz, double &ox, double &oy, double &oz) {
@@ -114,11 +114,6 @@ public:
       while (!imu_buf_.empty() && imu_buf_.front().stamp < t1 - 2.0)
         imu_buf_.pop_front();
     }
-    double vx = vel_x_.load(std::memory_order_relaxed);
-    double vy = vel_y_.load(std::memory_order_relaxed);
-    double vz = vel_z_.load(std::memory_order_relaxed);
-    double v_norm = std::sqrt(vx * vx + vy * vy + vz * vz);
-
     double prev_t = t0;
     for (const auto &s : sel) {
       double dt = s.stamp - prev_t;
@@ -128,13 +123,17 @@ public:
       double dR[9];
       kernels::rodrigues_mat(w, dR);
       kernels::mat3_mul(R_io, dR, R_io);
-      double a_norm = std::sqrt(s.ax * s.ax + s.ay * s.ay + s.az * s.az);
-      double g_norm = std::sqrt(s.gx * s.gx + s.gy * s.gy + s.gz * s.gz);
-      if (v_norm < 0.15 && g_norm < 0.05 && std::abs(a_norm - 9.81) < 0.35 && a_norm > 1e-6) {
-        double ax = s.ax / a_norm, ay = s.ay / a_norm, az = s.az / a_norm;
-        double ux = R_io[0] * ax + R_io[1] * ay + R_io[2] * az;
-        double uy = R_io[3] * ax + R_io[4] * ay + R_io[5] * az;
-        double corr[3] = {0.05 * uy, -0.05 * ux, 0.0};
+    }
+    if (!sel.empty()) {
+      // Align world roll/pitch to ICP-independent 6-axis IMU gravity unit vector (yaw untouched).
+      const auto &s = sel.back();
+      double ux = R_io[0] * s.gbx + R_io[1] * s.gby + R_io[2] * s.gbz;
+      double uy = R_io[3] * s.gbx + R_io[4] * s.gby + R_io[5] * s.gbz;
+      double uz = R_io[6] * s.gbx + R_io[7] * s.gby + R_io[8] * s.gbz;
+      double sin_a = std::hypot(ux, uy);
+      if (sin_a > 1e-9 && uz > 0.0) {
+        double k = std::atan2(sin_a, uz) / sin_a;
+        double corr[3] = {uy * k, -ux * k, 0.0};
         double cR[9];
         kernels::rodrigues_mat(corr, cR);
         kernels::mat3_mul(cR, R_io, R_io);
@@ -239,8 +238,6 @@ private:
   void on_imu(double stamp, double gx, double gy, double gz, double ax, double ay, double az) {
     {
       std::lock_guard<std::mutex> lk(imu_mu_);
-      if (imu_buf_.size() >= 2000) imu_buf_.pop_front();
-      imu_buf_.push_back({stamp, gx, gy, gz, ax, ay, az});
       double vx = vel_x_.load(std::memory_order_relaxed);
       double vy = vel_y_.load(std::memory_order_relaxed);
       double vz = vel_z_.load(std::memory_order_relaxed);
@@ -258,6 +255,34 @@ private:
           gyro_bias_[2] = bias_sum_[2] * inv;
         }
       }
+      double dt = (imu_g_stamp_ >= 0.0) ? (stamp - imu_g_stamp_) : 0.0;
+      if (dt > 0.0 && dt < 0.1) {
+        double nw[3] = {-(gx - gyro_bias_[0]) * dt, -(gy - gyro_bias_[1]) * dt, -(gz - gyro_bias_[2]) * dt};
+        double dRt[9];
+        kernels::rodrigues_mat(nw, dRt);
+        double nx = dRt[0] * imu_g_[0] + dRt[1] * imu_g_[1] + dRt[2] * imu_g_[2];
+        double ny = dRt[3] * imu_g_[0] + dRt[4] * imu_g_[1] + dRt[5] * imu_g_[2];
+        double nz = dRt[6] * imu_g_[0] + dRt[7] * imu_g_[1] + dRt[8] * imu_g_[2];
+        // Align gravity to accelerometer only during stationary ground calibration; in flight a
+        // tilted accelerating quadrotor at v=0 still reads a_body ≈ (0,0,+9.81) along body +Z.
+        if (bias_count_ < 2500 && a_norm > 1e-6 && v2 < 0.0225 && g2 < 0.0025 && std::abs(a_norm - 9.81) < 0.35) {
+          constexpr double alpha = 0.05;
+          double inv_a = alpha / a_norm;
+          double keep = 1.0 - alpha;
+          nx = keep * nx + ax * inv_a;
+          ny = keep * ny + ay * inv_a;
+          nz = keep * nz + az * inv_a;
+        }
+        double gn = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (gn > 1e-9) {
+          imu_g_[0] = nx / gn;
+          imu_g_[1] = ny / gn;
+          imu_g_[2] = nz / gn;
+        }
+      }
+      imu_g_stamp_ = stamp;
+      if (imu_buf_.size() >= 2000) imu_buf_.pop_front();
+      imu_buf_.push_back({stamp, gx, gy, gz, imu_g_[0], imu_g_[1], imu_g_[2]});
     }
     double prev = last_imu_stamp_.load(std::memory_order_relaxed);
     if (stamp > prev) {
@@ -345,6 +370,8 @@ private:
   double bias_sum_[3] = {0, 0, 0};
   double gyro_bias_[3] = {0, 0, 0};
   int bias_count_ = 0;
+  double imu_g_[3] = {0.0, 0.0, 1.0};
+  double imu_g_stamp_ = -1.0;
   std::atomic<double> last_imu_stamp_{-1.0};
   std::atomic<double> vel_x_{0.0}, vel_y_{0.0}, vel_z_{0.0};
 
