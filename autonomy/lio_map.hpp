@@ -353,11 +353,11 @@ public:
   mutable std::vector<uint8_t> inflated;
   mutable bool inflate_dirty = true;
   int r_xy = 3;
-  int r_z = 1;
+  int r_z = 2;
   std::vector<int32_t> xy_offsets;  // pairs (ox, oy)
 
   OccupancyMap(Vec3 org = {-42.0, -42.0, 0.0}, Vec3 size = {84.0, 84.0, 7.0}, double res = 0.5,
-               double inflate_xy = 1.05, double inflate_z = 0.5)
+               double inflate_xy = 1.05, double inflate_z = 0.75)
       : origin(org),
         resolution(res),
         nx(static_cast<int>(std::llround(size[0] / res))),

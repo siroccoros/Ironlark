@@ -709,43 +709,41 @@ void occ_update_body(float *grid, int nx, int ny, int nz, const double origin[3]
   const size_t total = static_cast<size_t>(nx) * ny * nz;
   const int ps = std::max(1, pt_stride);
   const int step_stride = std::max(1, ray_stride);
-  const float inv_res = static_cast<float>(1.0 / res);
-  const float ox = static_cast<float>(origin[0]), oy = static_cast<float>(origin[1]), oz = static_cast<float>(origin[2]);
-  const float sx = static_cast<float>(sensor_pos[0]), sy = static_cast<float>(sensor_pos[1]),
-              sz = static_cast<float>(sensor_pos[2]);
-  const float r00 = static_cast<float>(R[0]), r01 = static_cast<float>(R[1]), r02 = static_cast<float>(R[2]);
-  const float r10 = static_cast<float>(R[3]), r11 = static_cast<float>(R[4]), r12 = static_cast<float>(R[5]);
-  const float r20 = static_cast<float>(R[6]), r21 = static_cast<float>(R[7]), r22 = static_cast<float>(R[8]);
-  const float px0 = static_cast<float>(p_nav[0]), py0 = static_cast<float>(p_nav[1]), pz0 = static_cast<float>(p_nav[2]);
-  const float max_b2 = static_cast<float>((max_ray + 1.0) * (max_ray + 1.0));
-  const float min_r2 = 0.25f;
-  const float max_r2 = static_cast<float>(max_ray * max_ray);
-  const float res_f = static_cast<float>(res);
+  const double inv_res = 1.0 / res;
+  const double ox = origin[0], oy = origin[1], oz = origin[2];
+  const double sx = sensor_pos[0], sy = sensor_pos[1], sz = sensor_pos[2];
+  const double r00 = R[0], r01 = R[1], r02 = R[2];
+  const double r10 = R[3], r11 = R[4], r12 = R[5];
+  const double r20 = R[6], r21 = R[7], r22 = R[8];
+  const double px0 = p_nav[0], py0 = p_nav[1], pz0 = p_nav[2];
+  const double max_b2 = (max_ray + 1.0) * (max_ray + 1.0);
+  const double min_r2 = 0.25;
+  const double max_r2 = max_ray * max_ray;
 
   tl_occ_stamp.prepare(total);
   uint16_t hit_gen = tl_occ_stamp.gen;
   uint16_t *stamps = tl_occ_stamp.stamps.data();
 
-  struct RayF {
-    float dx, dy, dz, dist;
+  struct Ray {
+    double dx, dy, dz, dist;
     int hit_idx;
   };
-  thread_local std::vector<RayF> rays;
+  thread_local std::vector<Ray> rays;
   rays.clear();
   rays.reserve(static_cast<size_t>(n_pts / (ps * step_stride)) + 16);
 
   int kept = 0;
   for (int i = 0; i < n_pts; i += ps) {
-    const float bx = static_cast<float>(pts_body[i * 3 + 0]);
-    const float by = static_cast<float>(pts_body[i * 3 + 1]);
-    const float bz = static_cast<float>(pts_body[i * 3 + 2]);
-    const float b2 = bx * bx + by * by + bz * bz;
-    if (!(b2 >= 0.16f && b2 <= max_b2)) continue;
-    const float px = r00 * bx + r01 * by + r02 * bz + px0;
-    const float py = r10 * bx + r11 * by + r12 * bz + py0;
-    const float pz = r20 * bx + r21 * by + r22 * bz + pz0;
-    const float dx = px - sx, dy = py - sy, dz = pz - sz;
-    const float d2 = dx * dx + dy * dy + dz * dz;
+    const double bx = pts_body[i * 3 + 0];
+    const double by = pts_body[i * 3 + 1];
+    const double bz = pts_body[i * 3 + 2];
+    const double b2 = bx * bx + by * by + bz * bz;
+    if (!(b2 >= 0.16 && b2 <= max_b2)) continue;
+    const double px = r00 * bx + r01 * by + r02 * bz + px0;
+    const double py = r10 * bx + r11 * by + r12 * bz + py0;
+    const double pz = r20 * bx + r21 * by + r22 * bz + pz0;
+    const double dx = px - sx, dy = py - sy, dz = pz - sz;
+    const double d2 = dx * dx + dy * dy + dz * dz;
     if (!(d2 >= min_r2 && d2 <= max_r2)) continue;
     const int ix = static_cast<int>(std::floor((px - ox) * inv_res));
     const int iy = static_cast<int>(std::floor((py - oy) * inv_res));
@@ -772,34 +770,34 @@ void occ_update_body(float *grid, int nx, int ny, int nz, const double origin[3]
   stamps = tl_occ_stamp.stamps.data();
 
   for (const auto &ray : rays) {
-    const float end_dist = ray.dist - res_f * 1.1f;
-    if (end_dist <= res_f * 0.05f) continue;
-    const float inv_d = 1.0f / ray.dist;
-    const float ux = ray.dx * inv_d, uy = ray.dy * inv_d, uz = ray.dz * inv_d;
-    const float start_dist = 0.05f * end_dist;
-    const float len = end_dist - start_dist;
+    const double end_dist = ray.dist - res * 1.1;
+    if (end_dist <= res * 0.05) continue;
+    const double inv_d = 1.0 / ray.dist;
+    const double ux = ray.dx * inv_d, uy = ray.dy * inv_d, uz = ray.dz * inv_d;
+    const double start_dist = 0.05 * end_dist;
+    const double len = end_dist - start_dist;
 
-    const float gx = (sx + ux * start_dist - ox) * inv_res;
-    const float gy = (sy + uy * start_dist - oy) * inv_res;
-    const float gz = (sz + uz * start_dist - oz) * inv_res;
+    const double gx = (sx + ux * start_dist - ox) * inv_res;
+    const double gy = (sy + uy * start_dist - oy) * inv_res;
+    const double gz = (sz + uz * start_dist - oz) * inv_res;
     int ix = static_cast<int>(std::floor(gx));
     int iy = static_cast<int>(std::floor(gy));
     int iz = static_cast<int>(std::floor(gz));
 
-    const float vx = ux * inv_res, vy = uy * inv_res, vz = uz * inv_res;
-    const int step_x = (vx > 0.0f) ? 1 : (vx < 0.0f ? -1 : 0);
-    const int step_y = (vy > 0.0f) ? 1 : (vy < 0.0f ? -1 : 0);
-    const int step_z = (vz > 0.0f) ? 1 : (vz < 0.0f ? -1 : 0);
+    const double vx = ux * inv_res, vy = uy * inv_res, vz = uz * inv_res;
+    const int step_x = (vx > 0.0) ? 1 : (vx < 0.0 ? -1 : 0);
+    const int step_y = (vy > 0.0) ? 1 : (vy < 0.0 ? -1 : 0);
+    const int step_z = (vz > 0.0) ? 1 : (vz < 0.0 ? -1 : 0);
 
-    float t_max_x = (step_x > 0) ? ((ix + 1 - gx) / vx) : ((step_x < 0) ? ((ix - gx) / vx) : 1e30f);
-    float t_max_y = (step_y > 0) ? ((iy + 1 - gy) / vy) : ((step_y < 0) ? ((iy - gy) / vy) : 1e30f);
-    float t_max_z = (step_z > 0) ? ((iz + 1 - gz) / vz) : ((step_z < 0) ? ((iz - gz) / vz) : 1e30f);
-    const float t_dx = (step_x != 0) ? std::abs(1.0f / vx) : 1e30f;
-    const float t_dy = (step_y != 0) ? std::abs(1.0f / vy) : 1e30f;
-    const float t_dz = (step_z != 0) ? std::abs(1.0f / vz) : 1e30f;
+    double t_max_x = (step_x > 0) ? ((ix + 1 - gx) / vx) : ((step_x < 0) ? ((ix - gx) / vx) : 1e30);
+    double t_max_y = (step_y > 0) ? ((iy + 1 - gy) / vy) : ((step_y < 0) ? ((iy - gy) / vy) : 1e30);
+    double t_max_z = (step_z > 0) ? ((iz + 1 - gz) / vz) : ((step_z < 0) ? ((iz - gz) / vz) : 1e30);
+    const double t_dx = (step_x != 0) ? std::abs(1.0 / vx) : 1e30;
+    const double t_dy = (step_y != 0) ? std::abs(1.0 / vy) : 1e30;
+    const double t_dz = (step_z != 0) ? std::abs(1.0 / vz) : 1e30;
 
-    float t = 0.0f;
-    const int max_iters = static_cast<int>(len * inv_res * 3.0f) + 8;
+    double t = 0.0;
+    const int max_iters = static_cast<int>(len * inv_res * 3.0) + 8;
     for (int it = 0; it < max_iters; ++it) {
       if (static_cast<unsigned>(ix) < static_cast<unsigned>(nx) &&
           static_cast<unsigned>(iy) < static_cast<unsigned>(ny) &&
