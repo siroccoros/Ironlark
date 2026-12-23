@@ -161,75 +161,55 @@ std::string strip_comments(const std::string &src, bool is_hash) {
   size_t i = 0;
   while (i < n) {
     char c = src[i];
-    if (is_hash) {
-      if (c == '#') {
-        while (i < n && src[i] != '\n') ++i;
-        continue;
+    if (is_hash && c == '#') {
+      while (i < n && src[i] != '\n') ++i;
+      continue;
+    }
+    if (!is_hash && c == '/' && i + 1 < n && src[i + 1] == '/') {
+      while (i < n && src[i] != '\n') ++i;
+      continue;
+    }
+    if (!is_hash && c == '/' && i + 1 < n && src[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) {
+        if (src[i] == '\n') out.push_back('\n');
+        ++i;
       }
-      if ((c == '"' || c == '\'') && i + 2 < n && src[i + 1] == c && src[i + 2] == c) {
-        char q = c;
-        out.append(src, i, 3);
-        i += 3;
-        while (i < n) {
-          if (src[i] == '\\' && i + 1 < n) {
-            out.append(src, i, 2);
-            i += 2;
-            continue;
-          }
-          if (i + 2 < n && src[i] == q && src[i + 1] == q && src[i + 2] == q) {
-            out.append(src, i, 3);
-            i += 3;
-            break;
-          }
-          out.push_back(src[i++]);
+      if (i + 1 < n) i += 2;
+      out.push_back(' ');
+      continue;
+    }
+    if (is_hash && (c == '"' || c == '\'') && i + 2 < n && src[i + 1] == c && src[i + 2] == c) {
+      out.append(src, i, 3);
+      i += 3;
+      while (i < n) {
+        if (src[i] == '\\' && i + 1 < n) {
+          out.append(src, i, 2);
+          i += 2;
+          continue;
         }
-        continue;
-      }
-      if (c == '"' || c == '\'') {
-        char q = c;
+        if (i + 2 < n && src[i] == c && src[i + 1] == c && src[i + 2] == c) {
+          out.append(src, i, 3);
+          i += 3;
+          break;
+        }
         out.push_back(src[i++]);
-        while (i < n) {
-          if (src[i] == '\\' && i + 1 < n) {
-            out.append(src, i, 2);
-            i += 2;
-            continue;
-          }
-          char ch = src[i++];
-          out.push_back(ch);
-          if (ch == q || ch == '\n') break;
+      }
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      out.push_back(src[i++]);
+      while (i < n) {
+        if (src[i] == '\\' && i + 1 < n) {
+          out.append(src, i, 2);
+          i += 2;
+          continue;
         }
-        continue;
+        char ch = src[i++];
+        out.push_back(ch);
+        if (ch == c || ch == '\n') break;
       }
-    } else {
-      if (c == '/' && i + 1 < n && src[i + 1] == '/') {
-        while (i < n && src[i] != '\n') ++i;
-        continue;
-      }
-      if (c == '/' && i + 1 < n && src[i + 1] == '*') {
-        i += 2;
-        while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) {
-          if (src[i] == '\n') out.push_back('\n');
-          ++i;
-        }
-        if (i + 1 < n) i += 2;
-        out.push_back(' ');
-        continue;
-      }
-      if (c == '"' || c == '\'') {
-        char q = c;
-        out.push_back(src[i++]);
-        while (i < n) {
-          if (src[i] == '\\' && i + 1 < n) {
-            out.append(src, i, 2);
-            i += 2;
-            continue;
-          }
-          char ch = src[i++];
-          out.push_back(ch);
-          if (ch == q || ch == '\n') break;
-        }
-        continue;
-      }
+      continue;
     }
     out.push_back(src[i++]);
   }
@@ -428,28 +408,21 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     tc.check("test_sensors_config_rates_fit_2ms_step", ok);
   }
 
-  // 3. MAVLink v1/v2 wire codec & CRC16 X.25 loopback
+  // 3. MAVLink v1/v2 wire codec & CRC16 X.25
   {
-    int sv[2];
-    bool ok = (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-    if (ok) {
-      // Test CRC16 known vector & wire packet encode/decode through MavTcpConn-equivalent check
-      mav::WireLocalPosNed lp{12345, 1.5f, -2.5f, -3.0f, 0.4f, -0.2f, 0.1f};
-      uint8_t pkt[8 + sizeof(lp)];
-      pkt[0] = 0xFE;
-      pkt[1] = sizeof(lp);
-      pkt[2] = 7;
-      pkt[3] = 1;
-      pkt[4] = 1;
-      pkt[5] = 32;
-      std::memcpy(pkt + 6, &lp, sizeof(lp));
-      uint16_t crc = mav::crc16_x25(pkt + 1, 5 + sizeof(lp), 185);
-      uint16_t crc_bad = mav::crc16_x25(pkt + 1, 5 + sizeof(lp), 184);
-      ok = (crc != crc_bad && crc != 0 && mav::crc_extra_for(32) == 185 && mav::crc_extra_for(102) == 158 &&
-            mav::crc_extra_for(84) == 143);
-      ::close(sv[0]);
-      ::close(sv[1]);
-    }
+    mav::WireLocalPosNed lp{12345, 1.5f, -2.5f, -3.0f, 0.4f, -0.2f, 0.1f};
+    uint8_t pkt[8 + sizeof(lp)];
+    pkt[0] = 0xFE;
+    pkt[1] = sizeof(lp);
+    pkt[2] = 7;
+    pkt[3] = 1;
+    pkt[4] = 1;
+    pkt[5] = 32;
+    std::memcpy(pkt + 6, &lp, sizeof(lp));
+    uint16_t crc = mav::crc16_x25(pkt + 1, 5 + sizeof(lp), 185);
+    uint16_t crc_bad = mav::crc16_x25(pkt + 1, 5 + sizeof(lp), 184);
+    bool ok = (crc != crc_bad && crc != 0 && mav::crc_extra_for(32) == 185 && mav::crc_extra_for(102) == 158 &&
+               mav::crc_extra_for(84) == 143);
     tc.check("test_mavlink_wire_crc16_x25", ok);
   }
 
@@ -593,7 +566,7 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     cbs.map_json_and_etag = [] {
       return std::make_pair(std::string("{\"nx\":4,\"ny\":4}"), std::string("\"deadbeef\""));
     };
-    cbs.camera_frame = [](uint64_t, int, nav::CameraFrame &) { return false; };
+    cbs.camera_frame = [](uint64_t, nav::CameraFrame &) { return false; };
     cbs.submit_command = [](const json::Value &cmd) {
       if (!cmd.has("cmd") || cmd.at("cmd").as_str() != "hold") throw std::runtime_error("bad cmd");
       return std::string("{\"ok\":true,\"accepted\":\"hold\"}");
@@ -1561,63 +1534,7 @@ int main(int argc, char **argv) {
       tc.check_max_i64(fc.key + " unsynced_scans", mot.at("unsynced_scans").as_i64(), 0);
       tc.check_min_dbl(fc.key + " ekf_source_switches", meas.at("ekf_source_switches").as_num(), 2.0);
 
-      if (has_budgets && budgets.has("flights") && budgets.at("flights").has(fc.key)) {
-        const auto &fb = budgets.at("flights").at(fc.key);
-        const double lat_mul = ci_mode ? 2.5 : 1.0;
-        tc.check_min_dbl(fc.key + " min_clearance_m", mot.at("min_clearance_m").as_num(),
-                         fb.at("min_clearance_m_min").as_num());
-        tc.check_min_dbl(fc.key + " min_upright_cos", mot.at("min_upright_cos").as_num(),
-                         fb.at("min_upright_cos_min").as_num());
-        tc.check_max_dbl(fc.key + " lio_rmse_m", meas.at("lio_rmse_m").as_num(), fb.at("lio_rmse_m_max").as_num());
-        tc.check_max_dbl(fc.key + " src2_ekf_pos_err_p95", mot.at("src2_ekf_pos_err_p95").as_num(),
-                         fb.at("src2_ekf_pos_err_p95_max").as_num());
-        tc.check_max_dbl(fc.key + " return_home_error_m", meas.at("return_home_error_m").as_num(),
-                         fb.at("return_home_error_m_max").as_num());
-        tc.check_max_dbl(fc.key + " stop_overshoot_max_m", mot.at("stop_overshoot_max_m").as_num(),
-                         fb.at("stop_overshoot_max_m_max").as_num());
-        tc.check_max_dbl(fc.key + " airborne_s", mot.at("airborne_s").as_num(), fb.at("airborne_s_max").as_num());
-        tc.check_min_dbl(fc.key + " speed_moving_mean", mot.at("speed_moving_mean").as_num(),
-                         fb.at("speed_moving_mean_min").as_num());
-        tc.check_max_dbl(fc.key + " tilt_p95_deg", mot.at("tilt_p95_deg").as_num(), fb.at("tilt_p95_deg_max").as_num());
-        tc.check_max_dbl(fc.key + " roll_rate_p95_dps", mot.at("roll_rate_p95_dps").as_num(),
-                         fb.at("roll_rate_p95_dps_max").as_num());
-        tc.check_max_dbl(fc.key + " pitch_rate_p95_dps", mot.at("pitch_rate_p95_dps").as_num(),
-                         fb.at("pitch_rate_p95_dps_max").as_num());
-        tc.check_max_dbl(fc.key + " yaw_rate_p95_dps", mot.at("yaw_rate_p95_dps").as_num(),
-                         fb.at("yaw_rate_p95_dps_max").as_num());
-        tc.check_max_dbl(fc.key + " jerk_xy_p95", mot.at("jerk_xy_p95").as_num(), fb.at("jerk_xy_p95_max").as_num());
-        tc.check_max_dbl(fc.key + " plan_s_p95", tim.at("plan_s_p95").as_num(),
-                         fb.at("plan_s_p95_max").as_num() * lat_mul);
-        tc.check_max_dbl(fc.key + " plan_s_max", tim.at("plan_s_max").as_num(),
-                         fb.at("plan_s_max_max").as_num() * lat_mul);
-        tc.check_max_dbl(fc.key + " setpoint_gap_p99_s", tim.at("setpoint_gap_p99_s").as_num(),
-                         fb.at("setpoint_gap_p99_s_max").as_num() * lat_mul);
-        tc.check_min_dbl(fc.key + " frontiers_visited", meas.at("frontiers_visited").as_num(),
-                         fb.at("frontiers_visited_min").as_num());
-        tc.check_min_dbl(fc.key + " interior_free_volume_m3", meas.at("interior_free_volume_m3").as_num(),
-                         fb.at("interior_free_volume_m3_min").as_num());
-        // Live bare-metal resource ceilings for ironlark-autonomy (RAM, CPU, threads, FDs)
-        if (fo.proc.peak_pss_kb > 0) {
-          if (fb.has("autonomy_peak_pss_kb_max")) {
-            tc.check_max_i64(fc.key + " autonomy_peak_pss_kb", fo.proc.peak_pss_kb,
-                             fb.at("autonomy_peak_pss_kb_max").as_i64() + (ci_mode ? 4096 : 0));
-          }
-          if (fb.has("autonomy_cpu_s_max")) {
-            tc.check_max_dbl(fc.key + " autonomy_cpu_s", fo.proc.cpu_s,
-                             fb.at("autonomy_cpu_s_max").as_num() * (ci_mode ? 1.6 : 1.0));
-          }
-          if (fb.has("autonomy_max_threads_max")) {
-            tc.check_max_i64(fc.key + " autonomy_max_threads", fo.proc.max_threads,
-                             fb.at("autonomy_max_threads_max").as_i64());
-          }
-          if (fb.has("autonomy_max_fds_max")) {
-            tc.check_max_i64(fc.key + " autonomy_max_fds", fo.proc.max_fds,
-                             fb.at("autonomy_max_fds_max").as_i64() + (ci_mode ? 4 : 0));
-          }
-        } else if (fb.has("autonomy_peak_pss_kb_max")) {
-          tc.check(fc.key + " autonomy_proc_sampled", false, "failed to observe ironlark-autonomy in /proc");
-        }
-      } else {
+      if (!has_budgets || !budgets.has("flights") || !budgets.at("flights").has(fc.key)) {
         std::printf(
             "  [info] %s: air=%.1fs spd=%.2f clr=%.2fm lio=%.3fm ekf2=%.3fm roll95=%.1f pitch95=%.1f plan95=%.4fs "
             "vol=%.0f pss=%lldKB cpu=%.2fs thr=%lld fd=%lld\n",
@@ -1626,19 +1543,72 @@ int main(int argc, char **argv) {
             mot.at("roll_rate_p95_dps").as_num(), mot.at("pitch_rate_p95_dps").as_num(), tim.at("plan_s_p95").as_num(),
             meas.at("interior_free_volume_m3").as_num(), static_cast<long long>(fo.proc.peak_pss_kb), fo.proc.cpu_s,
             static_cast<long long>(fo.proc.max_threads), static_cast<long long>(fo.proc.max_fds));
+        continue;
       }
+      const auto &fb = budgets.at("flights").at(fc.key);
+      const double lat_mul = ci_mode ? 2.5 : 1.0;
+      tc.check_min_dbl(fc.key + " min_clearance_m", mot.at("min_clearance_m").as_num(),
+                       fb.at("min_clearance_m_min").as_num());
+      tc.check_min_dbl(fc.key + " min_upright_cos", mot.at("min_upright_cos").as_num(),
+                       fb.at("min_upright_cos_min").as_num());
+      tc.check_max_dbl(fc.key + " lio_rmse_m", meas.at("lio_rmse_m").as_num(), fb.at("lio_rmse_m_max").as_num());
+      tc.check_max_dbl(fc.key + " src2_ekf_pos_err_p95", mot.at("src2_ekf_pos_err_p95").as_num(),
+                       fb.at("src2_ekf_pos_err_p95_max").as_num());
+      tc.check_max_dbl(fc.key + " return_home_error_m", meas.at("return_home_error_m").as_num(),
+                       fb.at("return_home_error_m_max").as_num());
+      tc.check_max_dbl(fc.key + " stop_overshoot_max_m", mot.at("stop_overshoot_max_m").as_num(),
+                       fb.at("stop_overshoot_max_m_max").as_num());
+      tc.check_max_dbl(fc.key + " airborne_s", mot.at("airborne_s").as_num(), fb.at("airborne_s_max").as_num());
+      tc.check_min_dbl(fc.key + " speed_moving_mean", mot.at("speed_moving_mean").as_num(),
+                       fb.at("speed_moving_mean_min").as_num());
+      tc.check_max_dbl(fc.key + " tilt_p95_deg", mot.at("tilt_p95_deg").as_num(), fb.at("tilt_p95_deg_max").as_num());
+      tc.check_max_dbl(fc.key + " roll_rate_p95_dps", mot.at("roll_rate_p95_dps").as_num(),
+                       fb.at("roll_rate_p95_dps_max").as_num());
+      tc.check_max_dbl(fc.key + " pitch_rate_p95_dps", mot.at("pitch_rate_p95_dps").as_num(),
+                       fb.at("pitch_rate_p95_dps_max").as_num());
+      tc.check_max_dbl(fc.key + " yaw_rate_p95_dps", mot.at("yaw_rate_p95_dps").as_num(),
+                       fb.at("yaw_rate_p95_dps_max").as_num());
+      tc.check_max_dbl(fc.key + " jerk_xy_p95", mot.at("jerk_xy_p95").as_num(), fb.at("jerk_xy_p95_max").as_num());
+      tc.check_max_dbl(fc.key + " plan_s_p95", tim.at("plan_s_p95").as_num(),
+                       fb.at("plan_s_p95_max").as_num() * lat_mul);
+      tc.check_max_dbl(fc.key + " plan_s_max", tim.at("plan_s_max").as_num(),
+                       fb.at("plan_s_max_max").as_num() * lat_mul);
+      tc.check_max_dbl(fc.key + " setpoint_gap_p99_s", tim.at("setpoint_gap_p99_s").as_num(),
+                       fb.at("setpoint_gap_p99_s_max").as_num() * lat_mul);
+      tc.check_min_dbl(fc.key + " frontiers_visited", meas.at("frontiers_visited").as_num(),
+                       fb.at("frontiers_visited_min").as_num());
+      tc.check_min_dbl(fc.key + " interior_free_volume_m3", meas.at("interior_free_volume_m3").as_num(),
+                       fb.at("interior_free_volume_m3_min").as_num());
+      // Live bare-metal resource ceilings for ironlark-autonomy (RAM, CPU, threads, FDs)
+      if (fo.proc.peak_pss_kb <= 0) {
+        if (fb.has("autonomy_peak_pss_kb_max"))
+          tc.check(fc.key + " autonomy_proc_sampled", false, "failed to observe ironlark-autonomy in /proc");
+        continue;
+      }
+      if (fb.has("autonomy_peak_pss_kb_max"))
+        tc.check_max_i64(fc.key + " autonomy_peak_pss_kb", fo.proc.peak_pss_kb,
+                         fb.at("autonomy_peak_pss_kb_max").as_i64() + (ci_mode ? 4096 : 0));
+      if (fb.has("autonomy_cpu_s_max"))
+        tc.check_max_dbl(fc.key + " autonomy_cpu_s", fo.proc.cpu_s,
+                         fb.at("autonomy_cpu_s_max").as_num() * (ci_mode ? 1.6 : 1.0));
+      if (fb.has("autonomy_max_threads_max"))
+        tc.check_max_i64(fc.key + " autonomy_max_threads", fo.proc.max_threads,
+                         fb.at("autonomy_max_threads_max").as_i64());
+      if (fb.has("autonomy_max_fds_max"))
+        tc.check_max_i64(fc.key + " autonomy_max_fds", fo.proc.max_fds,
+                         fb.at("autonomy_max_fds_max").as_i64() + (ci_mode ? 4 : 0));
     }
   }
 
   // ==========================================================================
-  // 7. --dump or --ratchet
+  // 7. --dump or --ratchet (single candidate budget builder shared by both)
   // ==========================================================================
-  auto r3 = [](double x) { return std::round(x * 1000.0) / 1000.0; };
-  auto r2 = [](double x) { return std::round(x * 100.0) / 100.0; };
-  auto r1 = [](double x) { return std::round(x * 10.0) / 10.0; };
+  if (dump_measured || ratchet) {
+    auto r3 = [](double x) { return std::round(x * 1000.0) / 1000.0; };
+    auto r2 = [](double x) { return std::round(x * 100.0) / 100.0; };
+    auto r1 = [](double x) { return std::round(x * 10.0) / 10.0; };
 
-  if (dump_measured) {
-    json::Object root_j;
+    json::Object cand;
     json::Object elf_j;
     for (const auto &[rel, m] : elf_res) {
       if (!m.ok) continue;
@@ -1651,33 +1621,22 @@ int main(int argc, char **argv) {
       o["dt_needed_count"] = json::Value(static_cast<int64_t>(m.dt_needed.size()));
       elf_j[rel] = json::Value(std::move(o));
     }
-    root_j["elf"] = json::Value(std::move(elf_j));
+    cand["elf"] = json::Value(std::move(elf_j));
 
-    json::Object bj;
-    bj["occ_update_us"] = json::Value(r1(bm.occ_update.us * 1.45));
-    bj["occ_inflate_us"] = json::Value(r1(bm.occ_inflate.us * 1.45));
-    bj["map_clear2d_us"] = json::Value(r1(bm.map_clear2d.us * 1.45));
-    bj["occ_slice2d_us"] = json::Value(r1(bm.occ_slice2d.us * 1.45));
-    bj["occ_frontiers_us"] = json::Value(r1(bm.occ_frontiers.us * 1.45));
-    bj["astar_shortcut_us"] = json::Value(r1(bm.astar_shortcut.us * 1.45));
-    bj["lio_icp_us"] = json::Value(r1(bm.lio_icp.us * 1.45));
-    bj["traj_build_us"] = json::Value(r1(bm.traj_build.us * 1.45));
-    root_j["bench"] = json::Value(std::move(bj));
-
-    json::Object aj;
-    auto add_alloc = [&](const std::string &name, const KernelSample &ks) {
-      aj[name + "_count"] = json::Value(ks.alloc_count);
-      aj[name + "_bytes"] = json::Value(ks.alloc_bytes);
+    const std::pair<const char *, const KernelSample *> kBenchItems[] = {
+        {"occ_update", &bm.occ_update},       {"occ_inflate", &bm.occ_inflate},
+        {"map_clear2d", &bm.map_clear2d},     {"occ_slice2d", &bm.occ_slice2d},
+        {"occ_frontiers", &bm.occ_frontiers}, {"astar_shortcut", &bm.astar_shortcut},
+        {"lio_icp", &bm.lio_icp},             {"traj_build", &bm.traj_build},
     };
-    add_alloc("occ_update", bm.occ_update);
-    add_alloc("occ_inflate", bm.occ_inflate);
-    add_alloc("map_clear2d", bm.map_clear2d);
-    add_alloc("occ_slice2d", bm.occ_slice2d);
-    add_alloc("occ_frontiers", bm.occ_frontiers);
-    add_alloc("astar_shortcut", bm.astar_shortcut);
-    add_alloc("lio_icp", bm.lio_icp);
-    add_alloc("traj_build", bm.traj_build);
-    root_j["allocs"] = json::Value(std::move(aj));
+    json::Object bj, aj;
+    for (const auto &[name, ks] : kBenchItems) {
+      bj[std::string(name) + "_us"] = json::Value(r1(ks->us * 1.45));
+      aj[std::string(name) + "_count"] = json::Value(ks->alloc_count);
+      aj[std::string(name) + "_bytes"] = json::Value(ks->alloc_bytes);
+    }
+    cand["bench"] = json::Value(std::move(bj));
+    cand["allocs"] = json::Value(std::move(aj));
 
     if (!flight_outcomes.empty()) {
       json::Object fj;
@@ -1716,125 +1675,37 @@ int main(int argc, char **argv) {
         }
         fj[k] = json::Value(std::move(o));
       }
-      root_j["flights"] = json::Value(std::move(fj));
+      cand["flights"] = json::Value(std::move(fj));
     }
-    std::printf("\n%s\n", json::dump(json::Value(std::move(root_j)), 2).c_str());
-    return 0;
-  }
 
-  if (ratchet) {
+    if (dump_measured) {
+      std::printf("\n%s\n", json::dump(json::Value(std::move(cand)), 2).c_str());
+      return 0;
+    }
+
     if (tc.failures > 0) {
       std::fprintf(stderr, "RATCHET REFUSED: %d check(s) failed — cannot loosen budgets.\n", tc.failures);
       return 1;
     }
     int tightened = 0;
-    auto tighten_max_i64 = [&](json::Object &o, const std::string &k, int64_t v) {
-      if (o.count(k) && v < o[k].as_i64()) {
-        std::printf("  [ratchet] %s: %lld -> %lld\n", k.c_str(), static_cast<long long>(o[k].as_i64()),
-                    static_cast<long long>(v));
-        o[k] = json::Value(v);
-        ++tightened;
-      }
-    };
-    auto tighten_max_dbl = [&](json::Object &o, const std::string &k, double v) {
-      if (o.count(k) && v < o[k].as_num() - 1e-6) {
-        std::printf("  [ratchet] %s: %.4f -> %.4f\n", k.c_str(), o[k].as_num(), v);
-        o[k] = json::Value(v);
-        ++tightened;
-      }
-    };
-    auto tighten_min_dbl = [&](json::Object &o, const std::string &k, double v) {
-      if (o.count(k) && v > o[k].as_num() + 1e-6) {
-        std::printf("  [ratchet] %s: %.4f -> %.4f\n", k.c_str(), o[k].as_num(), v);
-        o[k] = json::Value(v);
-        ++tightened;
-      }
-    };
-    auto tighten_min_i64 = [&](json::Object &o, const std::string &k, int64_t v) {
-      if (o.count(k) && v > o[k].as_i64()) {
-        std::printf("  [ratchet] %s: %lld -> %lld\n", k.c_str(), static_cast<long long>(o[k].as_i64()),
-                    static_cast<long long>(v));
-        o[k] = json::Value(v);
-        ++tightened;
-      }
-    };
-    if (budgets.has("elf")) {
-      auto &ej = budgets.as_obj_mut()["elf"].as_obj_mut();
-      for (const auto &[rel, m] : elf_res) {
-        if (!m.ok || !ej.count(rel)) continue;
-        auto &b = ej[rel].as_obj_mut();
-        tighten_max_i64(b, "file_bytes", m.file_bytes);
-        tighten_max_i64(b, "text_bytes", m.text_bytes);
-        tighten_max_i64(b, "eh_frame_bytes", m.eh_frame_bytes);
-        tighten_max_i64(b, "rela_dyn_bytes", m.rela_dyn_bytes);
-        tighten_max_i64(b, "exported_dynsyms", m.exported_dynsyms);
-        tighten_max_i64(b, "dt_needed_count", static_cast<int64_t>(m.dt_needed.size()));
-      }
-    }
-    if (budgets.has("bench")) {
-      auto &bj = budgets.as_obj_mut()["bench"].as_obj_mut();
-      tighten_max_dbl(bj, "occ_update_us", r1(bm.occ_update.us * 1.45));
-      tighten_max_dbl(bj, "occ_inflate_us", r1(bm.occ_inflate.us * 1.45));
-      tighten_max_dbl(bj, "map_clear2d_us", r1(bm.map_clear2d.us * 1.45));
-      tighten_max_dbl(bj, "occ_slice2d_us", r1(bm.occ_slice2d.us * 1.45));
-      tighten_max_dbl(bj, "occ_frontiers_us", r1(bm.occ_frontiers.us * 1.45));
-      tighten_max_dbl(bj, "astar_shortcut_us", r1(bm.astar_shortcut.us * 1.45));
-      tighten_max_dbl(bj, "lio_icp_us", r1(bm.lio_icp.us * 1.45));
-      tighten_max_dbl(bj, "traj_build_us", r1(bm.traj_build.us * 1.45));
-    }
-    if (budgets.has("allocs")) {
-      auto &aj = budgets.as_obj_mut()["allocs"].as_obj_mut();
-      auto tighten_alloc = [&](const std::string &name, const KernelSample &ks) {
-        tighten_max_i64(aj, name + "_count", ks.alloc_count);
-        tighten_max_i64(aj, name + "_bytes", ks.alloc_bytes);
-      };
-      tighten_alloc("occ_update", bm.occ_update);
-      tighten_alloc("occ_inflate", bm.occ_inflate);
-      tighten_alloc("map_clear2d", bm.map_clear2d);
-      tighten_alloc("occ_slice2d", bm.occ_slice2d);
-      tighten_alloc("occ_frontiers", bm.occ_frontiers);
-      tighten_alloc("astar_shortcut", bm.astar_shortcut);
-      tighten_alloc("lio_icp", bm.lio_icp);
-      tighten_alloc("traj_build", bm.traj_build);
-    }
-    if (budgets.has("flights") && !flight_outcomes.empty()) {
-      auto &fj = budgets.as_obj_mut()["flights"].as_obj_mut();
-      for (const auto &[k, fo] : flight_outcomes) {
-        if (!fo.ok || !fj.count(k)) continue;
-        auto &o = fj[k].as_obj_mut();
-        const auto &meas = fo.result.at("measurements");
-        const auto &mot = fo.result.at("motion");
-        const auto &tim = fo.report.at("timing");
-        tighten_min_dbl(o, "min_clearance_m_min", r2(std::max(1.0, mot.at("min_clearance_m").as_num() - 0.15)));
-        tighten_min_dbl(o, "min_upright_cos_min", r3(std::min(0.975, mot.at("min_upright_cos").as_num() - 0.015)));
-        tighten_max_dbl(o, "lio_rmse_m_max", r3(std::max(0.08, meas.at("lio_rmse_m").as_num() * 1.5 + 0.02)));
-        tighten_max_dbl(o, "src2_ekf_pos_err_p95_max",
-                        r3(std::max(0.18, mot.at("src2_ekf_pos_err_p95").as_num() * 1.4 + 0.03)));
-        tighten_max_dbl(o, "return_home_error_m_max",
-                        r3(std::max(0.15, meas.at("return_home_error_m").as_num() * 2.0 + 0.03)));
-        tighten_max_dbl(o, "stop_overshoot_max_m_max",
-                        r3(std::max(0.10, mot.at("stop_overshoot_max_m").as_num() * 2.0 + 0.04)));
-        tighten_max_dbl(o, "airborne_s_max", r1(mot.at("airborne_s").as_num() * 1.18 + 5.0));
-        tighten_min_dbl(o, "speed_moving_mean_min", r2(mot.at("speed_moving_mean").as_num() * 0.85));
-        tighten_max_dbl(o, "tilt_p95_deg_max", r2(mot.at("tilt_p95_deg").as_num() + 1.5));
-        tighten_max_dbl(o, "roll_rate_p95_dps_max", r2(mot.at("roll_rate_p95_dps").as_num() * 1.25 + 1.5));
-        tighten_max_dbl(o, "pitch_rate_p95_dps_max", r2(mot.at("pitch_rate_p95_dps").as_num() * 1.25 + 1.5));
-        tighten_max_dbl(o, "yaw_rate_p95_dps_max", r2(mot.at("yaw_rate_p95_dps").as_num() * 1.15 + 1.5));
-        tighten_max_dbl(o, "jerk_xy_p95_max", r2(mot.at("jerk_xy_p95").as_num() * 1.25 + 0.3));
-        tighten_max_dbl(o, "plan_s_p95_max", r3(std::max(0.015, tim.at("plan_s_p95").as_num() * 2.5)));
-        tighten_max_dbl(o, "plan_s_max_max", r3(std::max(0.040, tim.at("plan_s_max").as_num() * 2.5)));
-        tighten_max_dbl(o, "setpoint_gap_p99_s_max", r3(std::max(0.040, tim.at("setpoint_gap_p99_s").as_num() * 1.25)));
-        tighten_min_i64(o, "frontiers_visited_min", std::max<int64_t>(1, meas.at("frontiers_visited").as_i64() - 1));
-        tighten_min_dbl(o, "interior_free_volume_m3_min", r1(meas.at("interior_free_volume_m3").as_num() * 0.85));
-        if (fo.proc.peak_pss_kb > 0) {
-          tighten_max_i64(o, "autonomy_peak_pss_kb_max",
-                          static_cast<int64_t>(std::llround(fo.proc.peak_pss_kb * 1.18)));
-          tighten_max_dbl(o, "autonomy_cpu_s_max", r2(std::max(1.0, fo.proc.cpu_s * 1.35 + 0.5)));
-          tighten_max_i64(o, "autonomy_max_threads_max", fo.proc.max_threads);
-          tighten_max_i64(o, "autonomy_max_fds_max", fo.proc.max_fds + 4);
+    auto tighten_obj = [&](auto &&self, json::Object &dst, const json::Object &src) -> void {
+      for (const auto &[k, sv] : src) {
+        if (!dst.count(k)) continue;
+        auto &dv = dst[k];
+        if (dv.is_obj() && sv.is_obj()) {
+          self(self, dv.as_obj_mut(), sv.as_obj());
+          continue;
         }
+        if (!dv.is_num() || !sv.is_num()) continue;
+        bool is_floor = (k.size() >= 4 && k.compare(k.size() - 4, 4, "_min") == 0);
+        bool better = is_floor ? (sv.as_num() > dv.as_num() + 1e-6) : (sv.as_num() < dv.as_num() - 1e-6);
+        if (!better) continue;
+        std::printf("  [ratchet] %s: %.4f -> %.4f\n", k.c_str(), dv.as_num(), sv.as_num());
+        dv = sv;
+        ++tightened;
       }
-    }
+    };
+    tighten_obj(tighten_obj, budgets.as_obj_mut(), cand);
     if (tightened > 0) {
       fs::path tmp = budget_path;
       tmp += ".tmp";

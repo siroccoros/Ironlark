@@ -37,9 +37,6 @@ inline constexpr Vec3 v3_scale(const Vec3 &a, double s) {
 inline constexpr double v3_dot(const Vec3 &a, const Vec3 &b) {
   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
-inline constexpr Vec3 v3_cross(const Vec3 &a, const Vec3 &b) {
-  return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
-}
 inline double v3_norm2(const Vec3 &a) {
   return v3_dot(a, a);
 }
@@ -58,14 +55,6 @@ inline double v3_dist_xy(const Vec3 &a, const Vec3 &b) {
 
 inline constexpr Mat3 mat3_eye() {
   return {1, 0, 0, 0, 1, 0, 0, 0, 1};
-}
-
-inline Vec3 mat3_mul_vec(const Mat3 &R, const Vec3 &v) {
-  return {
-      R[0] * v[0] + R[1] * v[1] + R[2] * v[2],
-      R[3] * v[0] + R[4] * v[1] + R[5] * v[2],
-      R[6] * v[0] + R[7] * v[1] + R[8] * v[2],
-  };
 }
 
 inline void mat3_mul(const double A[9], const double B[9], double C[9]) {
@@ -215,9 +204,7 @@ struct LioTree {
     return static_cast<uint32_t>((static_cast<uint64_t>(key) * 0x9E3779B97F4A7C15ULL) >> hash_shift) & hash_mask;
   }
 
-  int32_t find_bucket(int64_t key) const;
   void build_index(const double *in_pts, int count);
-  void build(const double *in_pts, int count);
   void build_incremental(const double *in_pts, int count, const double *cached_normals, const uint8_t *cached_planar,
                          const uint8_t *valid_mask);
   int query_1nn(double qx, double qy, double qz, double max_d2, double &best_d2) const;
@@ -229,8 +216,6 @@ struct LioTree {
 // Public Kernels (compiled once in autonomy/math_kernels.cpp at -O3)
 // ============================================================================
 
-void occ_update(float *grid, int nx, int ny, int nz, const double origin[3], double res,
-                const double sensor_pos[3], const double *pts, int n_pts, double max_ray, int stride);
 void occ_update_body(float *grid, int nx, int ny, int nz, const double origin[3], double res,
                      const double sensor_pos[3], const double R[9], const double p_nav[3], const double *pts_body,
                      int n_pts, int pt_stride, double max_ray, int ray_stride);

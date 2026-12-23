@@ -92,16 +92,10 @@ inline std::string encode_map_slice_json(int nx, int ny, const kernels::Vec3 &or
   return out;
 }
 
-inline std::string encode_map_slice_json(const nav::OccupancyMap &occ, double z_lo = 1.1, double z_hi = 3.2) {
-  std::vector<uint8_t> cells;
-  occ.slice_2d(z_lo, z_hi, cells);
-  return encode_map_slice_json(occ.nx, occ.ny, occ.origin, occ.resolution, cells);
-}
-
 struct GcsCallbacks {
   std::function<std::string()> state_json;
   std::function<std::pair<std::string, std::string>()> map_json_and_etag;
-  std::function<bool(uint64_t after_seq, int timeout_ms, nav::CameraFrame &out)> camera_frame;
+  std::function<bool(uint64_t after_seq, nav::CameraFrame &out)> camera_frame;
   std::function<std::string(const json::Value &cmd)> submit_command;
 };
 
@@ -157,7 +151,6 @@ private:
     bool closed = false;
     bool waiting_cam = false;
     uint64_t cam_after = 0;
-    bool cam_native_bgra = false;
     bool cam_keep_alive = true;
     std::chrono::steady_clock::time_point cam_deadline{};
   };
@@ -204,41 +197,18 @@ private:
     return out;
   }
 
-  bool send_camera_frame(int fd, bool native_bgra, bool keep_alive, const nav::CameraFrame &cam_frame,
-                         std::vector<uint8_t> &rgba_half) {
-    const uint8_t *raw_ptr = cam_frame.bgra.data();
-    size_t raw_len = cam_frame.bgra.size();
-    int w = cam_frame.width, h = cam_frame.height;
-    if (!native_bgra) {
-      int hw = (w + 1) / 2, hh = (h + 1) / 2;
-      rgba_half.resize(static_cast<size_t>(hw) * hh * 4);
-      for (int y = 0; y < hh; ++y) {
-        const uint8_t *src_row = cam_frame.bgra.data() + static_cast<size_t>(y * 2) * w * 4;
-        uint8_t *dst_row = rgba_half.data() + static_cast<size_t>(y) * hw * 4;
-        for (int x = 0; x < hw; ++x) {
-          const uint8_t *sp = src_row + static_cast<size_t>(x * 2) * 4;
-          uint8_t *dp = dst_row + static_cast<size_t>(x) * 4;
-          dp[0] = sp[2];
-          dp[1] = sp[1];
-          dp[2] = sp[0];
-          dp[3] = sp[3];
-        }
-      }
-      w = hw;
-      h = hh;
-      raw_ptr = rgba_half.data();
-      raw_len = rgba_half.size();
-    }
+  bool send_camera_frame(int fd, bool keep_alive, const nav::CameraFrame &cam_frame) {
     char extra[256];
     std::snprintf(extra, sizeof(extra),
                   "X-Seq: %llu\r\n"
                   "X-Received-Ms: %lld\r\n"
-                  "X-Format: %s\r\n"
+                  "X-Format: bgra8\r\n"
                   "X-Width: %d\r\n"
                   "X-Height: %d\r\n",
                   static_cast<unsigned long long>(cam_frame.seq), static_cast<long long>(cam_frame.recv_ms),
-                  native_bgra ? "bgra8" : "rgba8", w, h);
-    return send_response(fd, 200, "OK", "application/octet-stream", raw_ptr, raw_len, extra, keep_alive);
+                  cam_frame.width, cam_frame.height);
+    return send_response(fd, 200, "OK", "application/octet-stream", cam_frame.bgra.data(), cam_frame.bgra.size(), extra,
+                         keep_alive);
   }
 
   static bool valid_camera_frame(const nav::CameraFrame &f, uint64_t after) {
@@ -247,7 +217,7 @@ private:
   }
 
   // Returns true if a full request was consumed (caller may loop for pipelined requests).
-  bool process_one_request(Client &c, nav::CameraFrame &cam_frame, std::vector<uint8_t> &rgba_half) {
+  bool process_one_request(Client &c, nav::CameraFrame &cam_frame) {
     size_t hdr_end = c.buf.find("\r\n\r\n");
     if (hdr_end == std::string::npos) return false;
 
@@ -339,26 +309,14 @@ private:
         }
       } else if (path == "/api/camera.raw") {
         uint64_t after = 0;
-        bool native_bgra = false;
-        size_t p0 = 0;
-        while (p0 <= query.size()) {
-          size_t amp = query.find('&', p0);
-          std::string_view part = (amp == std::string::npos) ? std::string_view(query).substr(p0)
-                                                             : std::string_view(query).substr(p0, amp - p0);
-          if (part.rfind("after=", 0) == 0) {
-            after = std::strtoull(std::string(part.substr(6)).c_str(), nullptr, 10);
-          } else if (part == "format=bgra") {
-            native_bgra = true;
-          }
-          if (amp == std::string::npos) break;
-          p0 = amp + 1;
+        if (auto pos = query.find("after="); pos != std::string::npos) {
+          after = std::strtoull(query.c_str() + pos + 6, nullptr, 10);
         }
-        if (cbs_.camera_frame(after, 0, cam_frame) && valid_camera_frame(cam_frame, after)) {
-          sent_ok = send_camera_frame(c.fd, native_bgra, keep_alive, cam_frame, rgba_half);
+        if (cbs_.camera_frame(after, cam_frame) && valid_camera_frame(cam_frame, after)) {
+          sent_ok = send_camera_frame(c.fd, keep_alive, cam_frame);
         } else {
           c.waiting_cam = true;
           c.cam_after = after;
-          c.cam_native_bgra = native_bgra;
           c.cam_keep_alive = keep_alive;
           c.cam_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
           return true;
@@ -394,7 +352,6 @@ private:
     std::vector<Client> clients;
     std::vector<struct pollfd> pfds;
     nav::CameraFrame cam_frame;
-    std::vector<uint8_t> rgba_half;
     char tmp[4096];
 
     while (!stop_.load(std::memory_order_acquire)) {
@@ -438,17 +395,13 @@ private:
         if (rev & POLLIN) {
           for (;;) {
             ssize_t n = ::recv(c.fd, tmp, sizeof(tmp), 0);
-            if (n > 0) {
-              c.buf.append(tmp, static_cast<size_t>(n));
-              if (c.buf.size() > 65536 + 1024 * 1024) {
-                c.closed = true;
-                break;
-              }
-            } else if (n == 0) {
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+            if (n <= 0) {
               c.closed = true;
               break;
-            } else {
-              if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+            }
+            c.buf.append(tmp, static_cast<size_t>(n));
+            if (c.buf.size() > 65536 + 1024 * 1024) {
               c.closed = true;
               break;
             }
@@ -456,15 +409,15 @@ private:
         } else if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
           c.closed = true;
         }
-        while (!c.closed && !c.waiting_cam && process_one_request(c, cam_frame, rgba_half)) {
+        while (!c.closed && !c.waiting_cam && process_one_request(c, cam_frame)) {
         }
       }
 
       auto now = std::chrono::steady_clock::now();
       for (auto &c : clients) {
         if (c.closed || !c.waiting_cam) continue;
-        if (cbs_.camera_frame(c.cam_after, 0, cam_frame) && valid_camera_frame(cam_frame, c.cam_after)) {
-          bool ok = send_camera_frame(c.fd, c.cam_native_bgra, c.cam_keep_alive, cam_frame, rgba_half);
+        if (cbs_.camera_frame(c.cam_after, cam_frame) && valid_camera_frame(cam_frame, c.cam_after)) {
+          bool ok = send_camera_frame(c.fd, c.cam_keep_alive, cam_frame);
           c.waiting_cam = false;
           if (!ok || !c.cam_keep_alive) c.closed = true;
         } else if (now >= c.cam_deadline) {

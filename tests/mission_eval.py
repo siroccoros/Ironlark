@@ -130,13 +130,13 @@ def main():
     sim_meta = json.loads((run / "sim-meta.json").read_text())
     tel_path = run / "telemetry.jsonl"
     statuses = []
-    if tel_path.is_file():
-        for line in tel_path.read_text().splitlines():
-            if '"STATUSTEXT"' in line:
-                try:
-                    statuses.append(json.loads(line).get("text", ""))
-                except ValueError:
-                    pass
+    for line in tel_path.read_text().splitlines() if tel_path.is_file() else ():
+        if '"STATUSTEXT"' not in line:
+            continue
+        try:
+            statuses.append(json.loads(line).get("text", ""))
+        except ValueError:
+            pass
 
     result = {"passed": False, "mission": "outdoor-to-cave-exploration", "estimator": "EKF3"}
     try:

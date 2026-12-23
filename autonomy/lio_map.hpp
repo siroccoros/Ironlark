@@ -27,7 +27,6 @@ using kernels::Mat3;
 using kernels::Quat;
 using kernels::Vec3;
 
-constexpr double LIDAR_CAPTURE_LEAD_S = 0.0;
 constexpr double VISION_LAG_ALLOWANCE_S = 0.015;
 
 struct Bounds3D {
@@ -129,7 +128,8 @@ public:
                   R[8] * last_kf_R_[8];
       double rot_cos = std::clamp((tr - 1.0) * 0.5, -1.0, 1.0);
       double turned_deg = std::acos(rot_cos) * (180.0 / kernels::kPi);
-      if (moved > 0.65 || turned_deg > 8.0 || (scan_count < 20 && scan_count % 5 == 0)) {
+      if (moved > 0.65 || std::abs(p[2] - last_kf_p_[2]) > 0.25 || turned_deg > 8.0 ||
+          (scan_count < 20 && scan_count % 5 == 0)) {
         insert_submap_body(scan_buf_.data(), n_scan, R, p);
         last_kf_p_ = p;
         last_kf_R_ = R;
@@ -153,6 +153,7 @@ private:
     double sx, sy, sz;
     double nx, ny, nz;
     int count;
+    uint32_t queued_gen;
     uint8_t occupied;
     uint8_t planar;
     uint8_t norm_valid;
@@ -219,6 +220,7 @@ private:
   void insert_submap_body(const double *scan_body, int n_scan, const Mat3 &R_cur, const Vec3 &p_cur) {
     const double inv_v = 1.0 / map_voxel;
     changed_cells_.clear();
+    const uint32_t qgen = ++insert_gen_;
     for (int i = 0; i < n_scan; ++i) {
       double bx = scan_body[i * 3 + 0], by = scan_body[i * 3 + 1], bz = scan_body[i * 3 + 2];
       double wx = R_cur[0] * bx + R_cur[1] * by + R_cur[2] * bz + p_cur[0];
@@ -238,6 +240,7 @@ private:
         cell->count = 1;
         cell->planar = 0;
         cell->norm_valid = 0;
+        cell->queued_gen = qgen;
         changed_cells_.push_back({gx, gy, gz});
       } else if (cell->count < 16) {
         cell->sx += wx;
@@ -245,7 +248,10 @@ private:
         cell->sz += wz;
         cell->count += 1;
         cell->norm_valid = 0;
-        changed_cells_.push_back({gx, gy, gz});
+        if (cell->queued_gen != qgen) {
+          cell->queued_gen = qgen;
+          changed_cells_.push_back({gx, gy, gz});
+        }
       }
     }
 
@@ -327,6 +333,7 @@ private:
   }
 
   SubmapTable submap_;
+  uint32_t insert_gen_ = 0;
   std::vector<std::array<int64_t, 3>> changed_cells_;
   std::vector<double> map_pts_;
   std::vector<uint32_t> map_slots_;
@@ -369,8 +376,6 @@ public:
     r_z = std::max(0, static_cast<int>(std::ceil(inflate_z / resolution)));
     build_xy_offsets(r_xy);
   }
-
-  OccupancyMap copy() const { return *this; }
 
   void copy_into(OccupancyMap &dst) const {
     dst.nx = nx;
@@ -422,13 +427,6 @@ public:
 
   int flat_idx(int ix, int iy, int iz) const { return (ix * ny + iy) * nz + iz; }
 
-  void update(const Vec3 &sensor_pos, const double *world_pts, int n_pts, double max_ray = 26.0, int stride = 4) {
-    if (n_pts <= 0) return;
-    kernels::occ_update(grid.data(), nx, ny, nz, origin.data(), resolution, sensor_pos.data(), world_pts, n_pts,
-                        max_ray, stride);
-    inflate_dirty = true;
-  }
-
   void update_body(const Vec3 &sensor_pos, const Mat3 &R, const Vec3 &p_nav, const double *pts_body, int n_pts,
                    int pt_stride = 3, double max_ray = 26.0, int ray_stride = 4) {
     if (n_pts <= 0) return;
@@ -453,8 +451,6 @@ public:
     if (!in_bounds(ix, iy, iz)) return false;
     return inflated_obstacles()[flat_idx(ix, iy, iz)] == 0;
   }
-
-  bool is_free_idx(int ix, int iy, int iz) const { return grid[flat_idx(ix, iy, iz)] < -0.45f; }
 
   std::vector<Vec3> frontiers(const Bounds3D &bounds, const Vec3 &current_pos, const std::vector<Vec3> &visited = {},
                               double min_sep = 2.5, int top_k = 12) const {
@@ -547,28 +543,6 @@ inline bool line_is_clear(const OccupancyMap &occ, const Vec3 &a, const Vec3 &b,
   const auto &inf = occ.inflated_obstacles();
   return kernels::planner_line_is_clear(occ.grid.data(), inf.data(), occ.nx, occ.ny, occ.nz, occ.origin.data(),
                                         occ.resolution, a.data(), b.data(), allow_unknown ? 1 : 0) != 0;
-}
-
-inline std::vector<Vec3> shortcut_path(const OccupancyMap &occ, const std::vector<Vec3> &wps,
-                                       bool allow_unknown = true) {
-  if (wps.size() <= 2) return wps;
-  const auto &inf = occ.inflated_obstacles();
-  thread_local std::vector<double> in_flat, out_flat;
-  in_flat.resize(wps.size() * 3);
-  for (size_t i = 0; i < wps.size(); ++i) {
-    in_flat[i * 3 + 0] = wps[i][0];
-    in_flat[i * 3 + 1] = wps[i][1];
-    in_flat[i * 3 + 2] = wps[i][2];
-  }
-  int max_out = static_cast<int>(wps.size()) * 2 + 4;
-  out_flat.resize(static_cast<size_t>(max_out) * 3);
-  int n = kernels::planner_shortcut(occ.grid.data(), inf.data(), occ.nx, occ.ny, occ.nz, occ.origin.data(),
-                                    occ.resolution, in_flat.data(), static_cast<int>(wps.size()), allow_unknown ? 1 : 0,
-                                    out_flat.data(), max_out);
-  std::vector<Vec3> out(static_cast<size_t>(n));
-  for (int i = 0; i < n; ++i)
-    out[i] = {out_flat[i * 3 + 0], out_flat[i * 3 + 1], out_flat[i * 3 + 2]};
-  return out;
 }
 
 inline std::vector<Vec3> plan_path(const OccupancyMap &occ, const Vec3 &start, const Vec3 &goal,
@@ -669,7 +643,7 @@ public:
 
   OccupancyMap map_snapshot() const {
     std::lock_guard<std::mutex> lk(map_mu_);
-    return occ_map_.copy();
+    return occ_map_;
   }
 
   void map_snapshot_into(OccupancyMap &dst) const {
@@ -708,9 +682,9 @@ public:
     return timing_;
   }
 
-  bool gcs_camera_frame(uint64_t after_seq, int timeout_ms, CameraFrame &out) {
+  bool gcs_camera_frame(uint64_t after_seq, CameraFrame &out) {
     if (!capture_camera_) return false;
-    return shm_.wait_camera(after_seq, timeout_ms, out.seq, out.width, out.height, out.recv_ms, out.bgra);
+    return shm_.wait_camera(after_seq, out.seq, out.width, out.height, out.recv_ms, out.bgra);
   }
 
 private:
@@ -787,13 +761,10 @@ private:
 
         if (!healthy && pilot_.ekf_source() == 1 && pilot_.gps_fix() >= 3) {
           std::optional<Vec3> ekf_cap;
-          if (auto clk = pilot_.median_clock_offset()) {
-            ekf_cap = pilot_.ekf_position_at(stamp - LIDAR_CAPTURE_LEAD_S + *clk);
-          }
+          if (auto clk = pilot_.median_clock_offset()) ekf_cap = pilot_.ekf_position_at(stamp + *clk);
           if (!ekf_cap) ekf_cap = pilot_.ekf_local_webots();
           if (ekf_cap) {
-            Vec3 off = pilot_.frame_offset();
-            lio_.p = kernels::v3_sub(*ekf_cap, off);
+            lio_.p = kernels::v3_sub(*ekf_cap, pilot_.frame_offset());
             if (auto ev = pilot_.ekf_vel_webots()) lio_.v = *ev;
           }
         }
@@ -812,17 +783,13 @@ private:
         double max_lag = (since_vis < 0.6) ? 0.22 : 0.35;
         if (send_lag <= max_lag) {
           pilot_.note_sensor_time(sensor_now);
-          pilot_.send_vision_estimate(stamp + lead, p_send, kernels::matrix_to_quaternion(R_send),
-                                      stamp + lead - LIDAR_CAPTURE_LEAD_S);
+          pilot_.send_vision_estimate(stamp + lead, p_send, kernels::matrix_to_quaternion(R_send), stamp + lead);
           last_vision_stamp_ = sensor_now;
         }
-        Vec3 off = pilot_.frame_offset();
-        Vec3 p_nav = kernels::v3_add(p, off);
+        Vec3 p_nav = kernels::v3_add(p, pilot_.frame_offset());
         if (pilot_.ekf_source() == 1 && pilot_.gps_fix() >= 3) {
           if (auto clk = pilot_.median_clock_offset()) {
-            if (auto ekf_cap = pilot_.ekf_position_at(stamp - LIDAR_CAPTURE_LEAD_S + *clk)) {
-              p_nav = *ekf_cap;
-            }
+            if (auto ekf_cap = pilot_.ekf_position_at(stamp + *clk)) p_nav = *ekf_cap;
           }
         }
         double t_off[3], q_off[4];

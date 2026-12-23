@@ -112,18 +112,6 @@ inline bool solve_6x6(double A[6][6], const double b[6], double x[6]) {
 
 // ============================================================================
 
-int32_t LioTree::find_bucket(int64_t key) const {
-  uint32_t slot = hash_key(key);
-  const Bucket *tab = table.data();
-  const uint32_t g = gen;
-  const uint32_t mask = hash_mask;
-  while (tab[slot].gen == g) {
-    if (tab[slot].key == key) return static_cast<int32_t>(slot);
-    slot = (slot + 1) & mask;
-  }
-  return -1;
-}
-
 void LioTree::build_index(const double *in_pts, int count) {
   n = count;
   pts.assign(in_pts, in_pts + static_cast<size_t>(count) * 3);
@@ -183,11 +171,6 @@ void LioTree::build_index(const double *in_pts, int count) {
     cell_pts[static_cast<size_t>(dst) * 3 + 1] = pts[static_cast<size_t>(i) * 3 + 1];
     cell_pts[static_cast<size_t>(dst) * 3 + 2] = pts[static_cast<size_t>(i) * 3 + 2];
   }
-}
-
-void LioTree::build(const double *in_pts, int count) {
-  build_index(in_pts, count);
-  compute_normals(nullptr);
 }
 
 // Incremental build: reuses valid cached normals and recomputes PCA only for dirty points.
@@ -550,31 +533,24 @@ inline void dt_1d_f(const float *f, float *out, int n, int *v, float *z) {
     float fq = f[q];
     if (fq >= kInf * 0.5f) continue;
     float q2 = fq + static_cast<float>(q * q);
-    float s;
-    for (;;) {
+    float s = -kInf;
+    while (k >= 0) {
       int vk = v[k];
       float fvk = f[vk];
-      if (fvk >= kInf * 0.5f) {
-        s = -kInf;
-      } else {
-        s = (q2 - (fvk + static_cast<float>(vk * vk))) / static_cast<float>(2 * (q - vk));
-      }
-      if (s <= z[k]) {
-        if (k == 0) {
-          v[0] = q;
-          z[1] = kInf;
-          goto next_q;
-        }
-        --k;
-      } else {
-        break;
-      }
+      s = (fvk >= kInf * 0.5f) ? -kInf : (q2 - (fvk + static_cast<float>(vk * vk))) / static_cast<float>(2 * (q - vk));
+      if (s > z[k]) break;
+      --k;
+    }
+    if (k < 0) {
+      k = 0;
+      v[0] = q;
+      z[1] = kInf;
+      continue;
     }
     ++k;
     v[k] = q;
     z[k] = s;
     z[k + 1] = kInf;
-  next_q:;
   }
   k = 0;
   for (int q = 0; q < n; ++q) {
@@ -588,119 +564,6 @@ inline void dt_1d_f(const float *f, float *out, int n, int *v, float *z) {
 // ============================================================================
 // Public Kernels
 // ============================================================================
-
-void occ_update(float *grid, int nx, int ny, int nz, const double origin[3], double res,
-                       const double sensor_pos[3], const double *pts, int n_pts, double max_ray, int stride) {
-  if (n_pts <= 0) return;
-  const size_t total = static_cast<size_t>(nx) * ny * nz;
-  const double inv_res = 1.0 / res;
-  const double min_r2 = 0.25;
-  const double max_r2 = max_ray * max_ray;
-  const double sx = sensor_pos[0], sy = sensor_pos[1], sz = sensor_pos[2];
-
-  tl_occ_stamp.prepare(total);
-  uint16_t hit_gen = tl_occ_stamp.gen;
-  uint16_t *stamps = tl_occ_stamp.stamps.data();
-
-  struct Ray {
-    double dx, dy, dz, dist;
-    int hit_idx;
-  };
-  thread_local std::vector<Ray> rays;
-  rays.clear();
-  const int step_stride = std::max(1, stride);
-  rays.reserve(static_cast<size_t>(n_pts / step_stride) + 16);
-
-  int kept = 0;
-  for (int i = 0; i < n_pts; ++i) {
-    double px = pts[i * 3 + 0], py = pts[i * 3 + 1], pz = pts[i * 3 + 2];
-    double dx = px - sx, dy = py - sy, dz = pz - sz;
-    double d2 = dx * dx + dy * dy + dz * dz;
-    if (!(d2 >= min_r2 && d2 <= max_r2)) continue;
-    int ix = static_cast<int>(std::floor((px - origin[0]) * inv_res));
-    int iy = static_cast<int>(std::floor((py - origin[1]) * inv_res));
-    int iz = static_cast<int>(std::floor((pz - origin[2]) * inv_res));
-    int hit_idx = -1;
-    if (ix >= 0 && ix < nx && iy >= 0 && iy < ny && iz >= 0 && iz < nz) {
-      hit_idx = (ix * ny + iy) * nz + iz;
-      if (stamps[hit_idx] != hit_gen) {
-        stamps[hit_idx] = hit_gen;
-        float v = grid[hit_idx] + 1.2f;
-        grid[hit_idx] = v > 4.0f ? 4.0f : v;
-      }
-    }
-    if (kept % step_stride == 0) {
-      rays.push_back({dx, dy, dz, std::sqrt(d2), hit_idx});
-    }
-    ++kept;
-  }
-
-  tl_occ_stamp.prepare(total);
-  uint16_t free_gen = tl_occ_stamp.gen;
-  stamps = tl_occ_stamp.stamps.data();
-
-  for (const auto &ray : rays) {
-    double end_dist = ray.dist - res * 1.1;
-    if (end_dist <= res * 0.05) continue;
-    double inv_d = 1.0 / ray.dist;
-    double ux = ray.dx * inv_d, uy = ray.dy * inv_d, uz = ray.dz * inv_d;
-    double start_dist = 0.05 * end_dist;
-    double len = end_dist - start_dist;
-
-    double gx = (sx + ux * start_dist - origin[0]) * inv_res;
-    double gy = (sy + uy * start_dist - origin[1]) * inv_res;
-    double gz = (sz + uz * start_dist - origin[2]) * inv_res;
-    int ix = static_cast<int>(std::floor(gx));
-    int iy = static_cast<int>(std::floor(gy));
-    int iz = static_cast<int>(std::floor(gz));
-
-    double vx = ux * inv_res, vy = uy * inv_res, vz = uz * inv_res;
-    int step_x = (vx > 0) ? 1 : (vx < 0 ? -1 : 0);
-    int step_y = (vy > 0) ? 1 : (vy < 0 ? -1 : 0);
-    int step_z = (vz > 0) ? 1 : (vz < 0 ? -1 : 0);
-
-    double t_max_x = (step_x > 0) ? ((ix + 1 - gx) / vx) : ((step_x < 0) ? ((ix - gx) / vx) : 1e30);
-    double t_max_y = (step_y > 0) ? ((iy + 1 - gy) / vy) : ((step_y < 0) ? ((iy - gy) / vy) : 1e30);
-    double t_max_z = (step_z > 0) ? ((iz + 1 - gz) / vz) : ((step_z < 0) ? ((iz - gz) / vz) : 1e30);
-    double t_dx = (step_x != 0) ? std::abs(1.0 / vx) : 1e30;
-    double t_dy = (step_y != 0) ? std::abs(1.0 / vy) : 1e30;
-    double t_dz = (step_z != 0) ? std::abs(1.0 / vz) : 1e30;
-
-    double t = 0.0;
-    int max_iters = static_cast<int>(len * inv_res * 3.0) + 8;
-    for (int it = 0; it < max_iters; ++it) {
-      if (ix >= 0 && ix < nx && iy >= 0 && iy < ny && iz >= 0 && iz < nz) {
-        int idx = (ix * ny + iy) * nz + iz;
-        if (idx != ray.hit_idx && stamps[idx] != free_gen) {
-          stamps[idx] = free_gen;
-          float v = grid[idx] - 0.35f;
-          grid[idx] = v < -3.0f ? -3.0f : v;
-        }
-      }
-      if (t_max_x <= t_max_y && t_max_x <= t_max_z) {
-        t = t_max_x;
-        t_max_x += t_dx;
-        ix += step_x;
-      } else if (t_max_y <= t_max_z) {
-        t = t_max_y;
-        t_max_y += t_dy;
-        iy += step_y;
-      } else {
-        t = t_max_z;
-        t_max_z += t_dz;
-        iz += step_z;
-      }
-      if (t > len) break;
-    }
-  }
-
-  int cx = static_cast<int>(std::floor((sx - origin[0]) * inv_res));
-  int cy = static_cast<int>(std::floor((sy - origin[1]) * inv_res));
-  int cz = static_cast<int>(std::floor((sz - origin[2]) * inv_res));
-  if (cx >= 0 && cx < nx && cy >= 0 && cy < ny && cz >= 0 && cz < nz) {
-    grid[(cx * ny + cy) * nz + cz] = -2.0f;
-  }
-}
 
 void occ_update_body(float *grid, int nx, int ny, int nz, const double origin[3], double res,
                             const double sensor_pos[3], const double R[9], const double p_nav[3],
@@ -837,87 +700,66 @@ void occ_update_body(float *grid, int nx, int ny, int nz, const double origin[3]
 }
 
 void occ_inflate(const float *grid, uint8_t *out, int nx, int ny, int nz, int rz, const int32_t *xy_offsets,
-                        int n_offsets) {
+                 int n_offsets) {
   const size_t nxy = static_cast<size_t>(nx) * ny;
-  if (nz <= 64) {
-    int max_r = 0;
-    for (int k = 0; k < n_offsets; ++k) {
-      max_r = std::max(max_r, std::abs(xy_offsets[k * 2 + 0]));
-      max_r = std::max(max_r, std::abs(xy_offsets[k * 2 + 1]));
-    }
-    const int pnx = nx + 2 * max_r;
-    const int pny = ny + 2 * max_r;
-    thread_local std::vector<uint64_t> pad_cols;
-    thread_local std::vector<uint64_t> out_cols;
-    pad_cols.assign(static_cast<size_t>(pnx) * pny, 0ULL);
-    out_cols.assign(nxy, 0ULL);
-    const uint64_t z_mask = (nz == 64) ? ~0ULL : ((1ULL << nz) - 1ULL);
-
-    bool any = false;
-    for (int x = 0; x < nx; ++x) {
-      uint64_t *pdst = &pad_cols[(x + max_r) * pny + max_r];
-      const float *gbase = grid + static_cast<size_t>(x) * ny * nz;
-      for (int y = 0; y < ny; ++y) {
-        const float *col = gbase + y * nz;
-        uint64_t m = 0ULL;
-        for (int z = 0; z < nz; ++z) {
-          m |= static_cast<uint64_t>(col[z] > 0.7f) << z;
-        }
-        if (m) {
-          any = true;
-          uint64_t zd = m;
-          for (int dz = 1; dz <= rz; ++dz)
-            zd |= (m << dz) | (m >> dz);
-          pdst[y] = zd & z_mask;
-        }
-      }
-    }
-    if (!any) {
-      std::memset(out, 0, nxy * nz);
-      return;
-    }
-    for (int k = 0; k < n_offsets; ++k) {
-      const int ox = max_r - xy_offsets[k * 2 + 0];
-      const int oy = max_r - xy_offsets[k * 2 + 1];
-      for (int x = 0; x < nx; ++x) {
-        const uint64_t *__restrict src = &pad_cols[(x + ox) * pny + oy];
-        uint64_t *__restrict dst = &out_cols[x * ny];
-        for (int y = 0; y < ny; ++y)
-          dst[y] |= src[y];
-      }
-    }
-    for (size_t c = 0; c < nxy; ++c) {
-      uint64_t m = out_cols[c];
-      uint8_t *dst = out + c * nz;
-      if (!m) {
-        std::memset(dst, 0, nz);
-      } else {
-        for (int z = 0; z < nz; ++z)
-          dst[z] = static_cast<uint8_t>((m >> z) & 1ULL);
-      }
-    }
+  if (nz <= 0 || nz > 64) {
+    std::memset(out, 0, nxy * static_cast<size_t>(std::max(0, nz)));
     return;
   }
 
-  std::memset(out, 0, nxy * nz);
+  int max_r = 0;
+  for (int k = 0; k < n_offsets; ++k) {
+    max_r = std::max(max_r, std::abs(xy_offsets[k * 2 + 0]));
+    max_r = std::max(max_r, std::abs(xy_offsets[k * 2 + 1]));
+  }
+  const int pnx = nx + 2 * max_r;
+  const int pny = ny + 2 * max_r;
+  thread_local std::vector<uint64_t> pad_cols;
+  thread_local std::vector<uint64_t> out_cols;
+  pad_cols.assign(static_cast<size_t>(pnx) * pny, 0ULL);
+  out_cols.assign(nxy, 0ULL);
+  const uint64_t z_mask = (nz == 64) ? ~0ULL : ((1ULL << nz) - 1ULL);
+
+  bool any = false;
   for (int x = 0; x < nx; ++x) {
+    uint64_t *pdst = &pad_cols[(x + max_r) * pny + max_r];
+    const float *gbase = grid + static_cast<size_t>(x) * ny * nz;
     for (int y = 0; y < ny; ++y) {
-      const float *col = grid + (x * ny + y) * nz;
-      for (int z = 0; z < nz; ++z) {
-        if (!(col[z] > 0.7f)) continue;
-        int zlo = std::max(0, z - rz), zhi = std::min(nz - 1, z + rz);
-        for (int k = 0; k < n_offsets; ++k) {
-          int tx = x + xy_offsets[k * 2 + 0];
-          int ty = y + xy_offsets[k * 2 + 1];
-          if (static_cast<unsigned>(tx) < static_cast<unsigned>(nx) &&
-              static_cast<unsigned>(ty) < static_cast<unsigned>(ny)) {
-            uint8_t *dst = out + (tx * ny + ty) * nz;
-            for (int tz = zlo; tz <= zhi; ++tz)
-              dst[tz] = 1;
-          }
-        }
-      }
+      const float *col = gbase + y * nz;
+      uint64_t m = 0ULL;
+      for (int z = 0; z < nz; ++z)
+        m |= static_cast<uint64_t>(col[z] > 0.7f) << z;
+      if (!m) continue;
+      any = true;
+      uint64_t zd = m;
+      for (int dz = 1; dz <= rz; ++dz)
+        zd |= (m << dz) | (m >> dz);
+      pdst[y] = zd & z_mask;
     }
+  }
+  if (!any) {
+    std::memset(out, 0, nxy * nz);
+    return;
+  }
+  for (int k = 0; k < n_offsets; ++k) {
+    const int ox = max_r - xy_offsets[k * 2 + 0];
+    const int oy = max_r - xy_offsets[k * 2 + 1];
+    for (int x = 0; x < nx; ++x) {
+      const uint64_t *__restrict src = &pad_cols[(x + ox) * pny + oy];
+      uint64_t *__restrict dst = &out_cols[x * ny];
+      for (int y = 0; y < ny; ++y)
+        dst[y] |= src[y];
+    }
+  }
+  for (size_t c = 0; c < nxy; ++c) {
+    uint64_t m = out_cols[c];
+    uint8_t *dst = out + c * nz;
+    if (!m) {
+      std::memset(dst, 0, nz);
+      continue;
+    }
+    for (int z = 0; z < nz; ++z)
+      dst[z] = static_cast<uint8_t>((m >> z) & 1ULL);
   }
 }
 
@@ -1457,7 +1299,7 @@ int lio_voxel_downsample(const double *pts, int n_pts, double min_range, double 
   for (int i = 0; i < count; ++i) {
     double x = kept[i * 3 + 0], y = kept[i * 3 + 1], z = kept[i * 3 + 2];
     double za = R_prior[6] * x + R_prior[7] * y + R_prior[8] * z + pz;
-    if (za > 0.3)
+    if (za > 0.55)
       above.push_back(i);
     else
       ground.push_back(i);

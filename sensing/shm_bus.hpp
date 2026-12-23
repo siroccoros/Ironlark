@@ -211,15 +211,6 @@ public:
     return n;
   }
 
-  int total_attached_count() const {
-    int n = 0;
-    for (int i = 0; i < kShmMaxReaders; ++i) {
-      uint32_t st = hdr_->readers[i].state.load(std::memory_order_acquire);
-      if (st != 0) ++n;
-    }
-    return n;
-  }
-
   // Write a single framed message (header + up to two payload chunks) into the ring.
   // Returns false if backpressure timed out on a lossless reader.
   bool write_frame(uint8_t kind, int64_t time_ns, const void *p1, size_t n1, const void *p2 = nullptr, size_t n2 = 0,
@@ -229,37 +220,25 @@ public:
     if (frame_bytes >= kShmRingBytes) return false;
 
     const uint64_t wpos = hdr_->write_pos.load(std::memory_order_relaxed);
+    auto is_blocked = [&] {
+      for (int i = 0; i < kShmMaxReaders; ++i) {
+        if (hdr_->readers[i].state.load(std::memory_order_acquire) != 1 ||
+            hdr_->readers[i].lossless.load(std::memory_order_relaxed) == 0)
+          continue;
+        if (wpos - hdr_->readers[i].read_pos.load(std::memory_order_acquire) + frame_bytes > kShmRingBytes - 64)
+          return true;
+      }
+      return false;
+    };
 
     // Wait for any active lossless reader so we never overwrite unread recorded data.
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(backpressure_timeout_ms);
-    bool waiting = false;
-    uint32_t seq = 0;
-    for (;;) {
-      bool blocked = false;
-      for (int i = 0; i < kShmMaxReaders; ++i) {
-        if (hdr_->readers[i].state.load(std::memory_order_acquire) == 1 &&
-            hdr_->readers[i].lossless.load(std::memory_order_relaxed) != 0) {
-          uint64_t rpos = hdr_->readers[i].read_pos.load(std::memory_order_acquire);
-          if (wpos - rpos + frame_bytes > kShmRingBytes - 64) {
-            blocked = true;
-            break;
-          }
-        }
-      }
-      if (!blocked) {
-        if (waiting) hdr_->writer_waiting.fetch_sub(1, std::memory_order_acq_rel);
-        break;
-      }
-      if (!waiting) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        seq = hdr_->space_seq.load(std::memory_order_acquire);
-        hdr_->writer_waiting.fetch_add(1, std::memory_order_acq_rel);
-        waiting = true;
-        continue;
-      }
-      futex_wait(&hdr_->space_seq, seq, 10);
+    while (is_blocked()) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      uint32_t seq = hdr_->space_seq.load(std::memory_order_acquire);
+      hdr_->writer_waiting.fetch_add(1, std::memory_order_acq_rel);
+      if (is_blocked()) futex_wait(&hdr_->space_seq, seq, 10);
       hdr_->writer_waiting.fetch_sub(1, std::memory_order_acq_rel);
-      waiting = false;
     }
 
     WireHeader wh;
@@ -315,15 +294,14 @@ public:
         uint32_t st = hdr_->readers[i].state.load(std::memory_order_acquire);
         if (st == 0) continue;
         any_reader = true;
-        if (hdr_->readers[i].lossless.load(std::memory_order_acquire) != 0) {
-          any_lossless = true;
-          if (st != 2) {
-            lossless_pending = true;
-          } else {
-            uint64_t ack = hdr_->readers[i].acked_count.load(std::memory_order_acquire);
-            if (ack < min_lossless_ack) min_lossless_ack = ack;
-          }
+        if (hdr_->readers[i].lossless.load(std::memory_order_acquire) == 0) continue;
+        any_lossless = true;
+        if (st != 2) {
+          lossless_pending = true;
+          continue;
         }
+        uint64_t ack = hdr_->readers[i].acked_count.load(std::memory_order_acquire);
+        if (ack < min_lossless_ack) min_lossless_ack = ack;
       }
       if (had_lossless) *had_lossless = any_lossless;
       if (!lossless_pending) {
@@ -382,42 +360,48 @@ public:
     while (std::chrono::steady_clock::now() < deadline) {
       if (cancel && cancel->load(std::memory_order_acquire)) return false;
       int fd = ::shm_open(name_.c_str(), O_RDWR, 0600);
-      if (fd >= 0) {
-        struct stat st{};
-        if (::fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) >= kShmTotalBytes) {
-          void *p = ::mmap(nullptr, kShmTotalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-          if (p != MAP_FAILED) {
-            auto *hdr = reinterpret_cast<ShmHeader *>(p);
-            if (hdr->magic.load(std::memory_order_acquire) == kShmMagic) {
-              fd_ = fd;
-              base_ = static_cast<uint8_t *>(p);
-              hdr_ = hdr;
-              ring_ = base_ + kShmHeaderBytes;
-              // Claim a reader slot
-              for (int i = 0; i < kShmMaxReaders; ++i) {
-                uint32_t zero = 0;
-                if (hdr_->readers[i].state.compare_exchange_strong(zero, 1, std::memory_order_acq_rel)) {
-                  slot_ = i;
-                  lossless_ = lossless;
-                  hdr_->readers[i].pid.store(::getpid(), std::memory_order_relaxed);
-                  hdr_->readers[i].lossless.store(lossless ? 1u : 0u, std::memory_order_release);
-                  // Lossless readers always start at 0; realtime readers start at current write_pos
-                  // (which is 0 if attached at startup before first write).
-                  uint64_t start_pos = lossless ? 0ULL : hdr_->write_pos.load(std::memory_order_acquire);
-                  read_pos_ = start_pos;
-                  hdr_->readers[i].read_pos.store(start_pos, std::memory_order_release);
-                  hdr_->readers[i].acked_count.store(0, std::memory_order_release);
-                  return true;
-                }
-              }
-              ::munmap(p, kShmTotalBytes);
-            } else {
-              ::munmap(p, kShmTotalBytes);
-            }
-          }
-        }
-        ::close(fd);
+      if (fd < 0) {
+        ::usleep(5000);
+        continue;
       }
+      struct stat st{};
+      if (::fstat(fd, &st) != 0 || static_cast<size_t>(st.st_size) < kShmTotalBytes) {
+        ::close(fd);
+        ::usleep(5000);
+        continue;
+      }
+      void *p = ::mmap(nullptr, kShmTotalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      if (p == MAP_FAILED) {
+        ::close(fd);
+        ::usleep(5000);
+        continue;
+      }
+      auto *hdr = reinterpret_cast<ShmHeader *>(p);
+      if (hdr->magic.load(std::memory_order_acquire) != kShmMagic) {
+        ::munmap(p, kShmTotalBytes);
+        ::close(fd);
+        ::usleep(5000);
+        continue;
+      }
+      for (int i = 0; i < kShmMaxReaders; ++i) {
+        uint32_t zero = 0;
+        if (!hdr->readers[i].state.compare_exchange_strong(zero, 1, std::memory_order_acq_rel)) continue;
+        fd_ = fd;
+        base_ = static_cast<uint8_t *>(p);
+        hdr_ = hdr;
+        ring_ = base_ + kShmHeaderBytes;
+        slot_ = i;
+        lossless_ = lossless;
+        hdr_->readers[i].pid.store(::getpid(), std::memory_order_relaxed);
+        hdr_->readers[i].lossless.store(lossless ? 1u : 0u, std::memory_order_release);
+        uint64_t start_pos = lossless ? 0ULL : hdr_->write_pos.load(std::memory_order_acquire);
+        read_pos_ = start_pos;
+        hdr_->readers[i].read_pos.store(start_pos, std::memory_order_release);
+        hdr_->readers[i].acked_count.store(0, std::memory_order_release);
+        return true;
+      }
+      ::munmap(p, kShmTotalBytes);
+      ::close(fd);
       ::usleep(5000);
     }
     return false;
@@ -425,15 +409,6 @@ public:
 
   const ShmStaticMeta &meta() const { return hdr_->meta; }
   ShmHeader *header() const { return hdr_; }
-
-  void notify_lidar_done(int64_t stamp_ms) {
-    if (!hdr_) return;
-    hdr_->lidar_done_ms.store(stamp_ms, std::memory_order_release);
-    hdr_->lidar_done_seq.fetch_add(1, std::memory_order_release);
-    if (hdr_->lidar_done_waiters.load(std::memory_order_acquire) > 0) {
-      futex_wake_all(&hdr_->lidar_done_seq);
-    }
-  }
 
   enum class ReadStatus { Ok, Timeout, Eof, Error };
 
