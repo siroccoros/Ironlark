@@ -51,4 +51,4 @@ SIM_GPS1_NUMSATS 10
 # Software-only simulation: no physical RC/GCS failsafe; EKF failsafe stays at Copter default (Land).
 FS_THR_ENABLE 0
 FS_GCS_ENABLE 0
-LOG_DISARMED 1
+LOG_BACKEND_TYPE 0
