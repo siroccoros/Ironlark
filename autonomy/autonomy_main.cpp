@@ -783,7 +783,9 @@ public:
     std::vector<Vec3> visited = {pos0};
     double start_sim = pilot_.has_sim_time() ? pilot_.sim_time() : 0.0;
 
-    while (static_cast<int>(visited.size()) - 1 < max_frontiers &&
+    while ((static_cast<int>(visited.size()) - 1 < max_frontiers ||
+            (frontiers_visited_.load(std::memory_order_relaxed) == 0 &&
+             static_cast<int>(visited.size()) - 1 < max_frontiers + 2)) &&
            ((pilot_.has_sim_time() ? pilot_.sim_time() : 0.0) - start_sim) < budget_s) {
       if (is_preempted()) return NavStatus::Preempted;
       Vec3 pos = perception_.nav_pos();
@@ -891,7 +893,9 @@ public:
       }
       if (!target) break;
 
-      double rem_budget = budget_s - ((pilot_.has_sim_time() ? pilot_.sim_time() : 0.0) - start_sim);
+      double eff_budget =
+          frontiers_visited_.load(std::memory_order_relaxed) > 0 ? std::min(budget_s, 38.0) : budget_s;
+      double rem_budget = eff_budget - ((pilot_.has_sim_time() ? pilot_.sim_time() : 0.0) - start_sim);
       if (frontiers_visited_.load(std::memory_order_relaxed) > 0 && rem_budget < 8.0) break;
       double leg_timeout = std::clamp(rem_budget, 8.0, 28.0);
 
