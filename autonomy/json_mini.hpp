@@ -109,8 +109,10 @@ public:
   }
 
 private:
+  static constexpr int kMaxDepth = 32;
   std::string_view s_;
   size_t pos_ = 0;
+  int depth_ = 0;
 
   [[noreturn]] __attribute__((noinline, cold)) static void fail(const char *msg) { throw std::runtime_error(msg); }
 
@@ -140,11 +142,13 @@ private:
     skip_ws();
     char c = peek();
     if (c == '{') {
+      if (++depth_ > kMaxDepth) fail("JSON nesting too deep");
       ++pos_;
       Object out;
       skip_ws();
       if (peek() == '}') {
         ++pos_;
+        --depth_;
         return Value(std::move(out));
       }
       for (;;) {
@@ -158,14 +162,17 @@ private:
         if (sep == '}') break;
         if (sep != ',') fail("expected ',' or '}'");
       }
+      --depth_;
       return Value(std::move(out));
     }
     if (c == '[') {
+      if (++depth_ > kMaxDepth) fail("JSON nesting too deep");
       ++pos_;
       Array out;
       skip_ws();
       if (peek() == ']') {
         ++pos_;
+        --depth_;
         return Value(std::move(out));
       }
       for (;;) {
@@ -175,6 +182,7 @@ private:
         if (sep == ']') break;
         if (sep != ',') fail("expected ',' or ']'");
       }
+      --depth_;
       return Value(std::move(out));
     }
     if (c == '"') return Value(parse_str());
@@ -286,7 +294,7 @@ private:
     }
     char *endp = nullptr;
     double val = std::strtod(cstr, &endp);
-    if (!endp || endp != cstr + len) fail("invalid JSON number");
+    if (!endp || endp != cstr + len || !std::isfinite(val)) fail("invalid JSON number");
     return val;
   }
 };

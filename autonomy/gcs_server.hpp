@@ -8,6 +8,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -92,6 +93,31 @@ inline std::string encode_map_slice_json(int nx, int ny, const kernels::Vec3 &or
   return out;
 }
 
+inline const std::string &validate_supervisory_command(const json::Value &cmd) {
+  if (!cmd.is_obj() || !cmd.has("cmd") || !cmd.at("cmd").is_str()) {
+    throw std::runtime_error("Missing cmd field");
+  }
+  const std::string &kind = cmd.at("cmd").as_str();
+  auto req_finite = [&](const char *k) {
+    if (!cmd.has(k) || !cmd.at(k).is_num() || !std::isfinite(cmd.at(k).as_num())) {
+      throw std::runtime_error(std::string("Invalid numeric field: ") + k);
+    }
+  };
+  if (kind == "goto") {
+    req_finite("x");
+    req_finite("y");
+    if (cmd.has("z") && !cmd.at("z").is_null()) req_finite("z");
+  } else if (kind == "explore") {
+    req_finite("x0");
+    req_finite("y0");
+    req_finite("x1");
+    req_finite("y1");
+  } else if (kind != "mission" && kind != "hold" && kind != "rth" && kind != "land") {
+    throw std::runtime_error("Unknown supervisory command: " + kind);
+  }
+  return kind;
+}
+
 struct GcsCallbacks {
   std::function<std::string()> state_json;
   std::function<std::pair<std::string, std::string>()> map_json_and_etag;
@@ -129,25 +155,43 @@ public:
     }
     int fl = ::fcntl(fd, F_GETFL, 0);
     if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int wfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wfd < 0) {
+      ::close(fd);
+      return false;
+    }
     listen_fd_ = fd;
+    wake_fd_ = wfd;
     serve_thread_ = std::thread(&GcsServer::serve_loop, this);
     return true;
   }
 
   void shutdown() {
     if (stop_.exchange(true)) return;
-    int fd = listen_fd_.exchange(-1);
-    if (fd >= 0) {
-      ::shutdown(fd, SHUT_RDWR);
-      ::close(fd);
+    if (wake_fd_ >= 0) {
+      uint64_t one = 1;
+      ssize_t ign = ::write(wake_fd_, &one, sizeof(one));
+      (void)ign;
     }
     if (serve_thread_.joinable()) serve_thread_.join();
+    if (wake_fd_ >= 0) {
+      ::close(wake_fd_);
+      wake_fd_ = -1;
+    }
+    if (listen_fd_ >= 0) {
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+    }
   }
 
 private:
   struct Client {
     int fd = -1;
     std::string buf;
+    std::string out_buf;
+    size_t out_off = 0;
+    bool close_after_send = false;
+    std::chrono::steady_clock::time_point write_deadline{};
     bool closed = false;
     bool waiting_cam = false;
     uint64_t cam_after = 0;
@@ -155,26 +199,54 @@ private:
     std::chrono::steady_clock::time_point cam_deadline{};
   };
 
-  static bool send_all(int fd, const void *buf, size_t len) {
+  static bool queue_bytes(Client &c, const void *buf, size_t len) {
+    if (len == 0) return true;
     const uint8_t *p = static_cast<const uint8_t *>(buf);
     size_t sent = 0;
-    while (sent < len) {
-      ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
-      if (n > 0) {
-        sent += static_cast<size_t>(n);
-      } else if (n < 0 && errno == EINTR) {
-        continue;
-      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        struct pollfd pfd{fd, POLLOUT, 0};
-        if (::poll(&pfd, 1, 5000) <= 0) return false;
-      } else {
-        return false;
+    if (c.out_buf.empty()) {
+      while (sent < len) {
+        ssize_t n = ::send(c.fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+          sent += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+          continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+          break;
+        } else {
+          return false;
+        }
       }
+    }
+    if (sent < len) {
+      constexpr size_t kMaxOutBuf = 4 * 1024 * 1024;
+      size_t rem = len - sent;
+      if (c.out_buf.size() - c.out_off + rem > kMaxOutBuf) return false;
+      if (c.out_buf.empty()) c.write_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+      c.out_buf.append(reinterpret_cast<const char *>(p + sent), rem);
     }
     return true;
   }
 
-  static bool send_response(int fd, int code, const char *status, const char *ctype, const void *body, size_t len,
+  static void flush_client(Client &c) {
+    while (c.out_off < c.out_buf.size()) {
+      ssize_t n = ::send(c.fd, c.out_buf.data() + c.out_off, c.out_buf.size() - c.out_off, MSG_NOSIGNAL);
+      if (n > 0) {
+        c.out_off += static_cast<size_t>(n);
+      } else if (n < 0 && errno == EINTR) {
+        continue;
+      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return;
+      } else {
+        c.closed = true;
+        return;
+      }
+    }
+    c.out_buf.clear();
+    c.out_off = 0;
+    if (c.close_after_send) c.closed = true;
+  }
+
+  static bool send_response(Client &c, int code, const char *status, const char *ctype, const void *body, size_t len,
                             const std::string &extra_headers = "", bool keep_alive = true) {
     char hdr[512];
     int n = std::snprintf(hdr, sizeof(hdr),
@@ -185,9 +257,16 @@ private:
                           "Connection: %s\r\n"
                           "%s\r\n",
                           code, status, ctype, len, keep_alive ? "keep-alive" : "close", extra_headers.c_str());
-    if (n <= 0) return false;
-    if (!send_all(fd, hdr, static_cast<size_t>(n))) return false;
-    return (len == 0) || send_all(fd, body, len);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(hdr)) return false;
+    if (!queue_bytes(c, hdr, static_cast<size_t>(n))) return false;
+    if (len > 0 && !queue_bytes(c, body, len)) return false;
+    if (!keep_alive) {
+      if (c.out_buf.empty())
+        c.closed = true;
+      else
+        c.close_after_send = true;
+    }
+    return true;
   }
 
   static std::string to_lower(std::string_view s) {
@@ -197,17 +276,18 @@ private:
     return out;
   }
 
-  bool send_camera_frame(int fd, bool keep_alive, const nav::CameraFrame &cam_frame) {
+  bool send_camera_frame(Client &c, bool keep_alive, const nav::CameraFrame &cam_frame) {
     char extra[256];
-    std::snprintf(extra, sizeof(extra),
-                  "X-Seq: %llu\r\n"
-                  "X-Received-Ms: %lld\r\n"
-                  "X-Format: bgra8\r\n"
-                  "X-Width: %d\r\n"
-                  "X-Height: %d\r\n",
-                  static_cast<unsigned long long>(cam_frame.seq), static_cast<long long>(cam_frame.recv_ms),
-                  cam_frame.width, cam_frame.height);
-    return send_response(fd, 200, "OK", "application/octet-stream", cam_frame.bgra.data(), cam_frame.bgra.size(), extra,
+    int en = std::snprintf(extra, sizeof(extra),
+                           "X-Seq: %llu\r\n"
+                           "X-Received-Ms: %lld\r\n"
+                           "X-Format: bgra8\r\n"
+                           "X-Width: %d\r\n"
+                           "X-Height: %d\r\n",
+                           static_cast<unsigned long long>(cam_frame.seq), static_cast<long long>(cam_frame.recv_ms),
+                           cam_frame.width, cam_frame.height);
+    if (en <= 0 || static_cast<size_t>(en) >= sizeof(extra)) return false;
+    return send_response(c, 200, "OK", "application/octet-stream", cam_frame.bgra.data(), cam_frame.bgra.size(), extra,
                          keep_alive);
   }
 
@@ -295,17 +375,17 @@ private:
     bool sent_ok = true;
     if (method == "GET") {
       if (path == "/" || path == "/index.html") {
-        sent_ok = send_response(c.fd, 200, "OK", "text/html; charset=utf-8", html_.data(), html_.size(), "", keep_alive);
+        sent_ok = send_response(c, 200, "OK", "text/html; charset=utf-8", html_.data(), html_.size(), "", keep_alive);
       } else if (path == "/api/state") {
         std::string js = cbs_.state_json();
-        sent_ok = send_response(c.fd, 200, "OK", "application/json", js.data(), js.size(), "", keep_alive);
+        sent_ok = send_response(c, 200, "OK", "application/json", js.data(), js.size(), "", keep_alive);
       } else if (path == "/api/map") {
         auto [js, etag] = cbs_.map_json_and_etag();
         std::string eh = "ETag: " + etag + "\r\n";
         if (!if_none_match.empty() && if_none_match == etag) {
-          sent_ok = send_response(c.fd, 304, "Not Modified", "application/json", nullptr, 0, eh, keep_alive);
+          sent_ok = send_response(c, 304, "Not Modified", "application/json", nullptr, 0, eh, keep_alive);
         } else {
-          sent_ok = send_response(c.fd, 200, "OK", "application/json", js.data(), js.size(), eh, keep_alive);
+          sent_ok = send_response(c, 200, "OK", "application/json", js.data(), js.size(), eh, keep_alive);
         }
       } else if (path == "/api/camera.raw") {
         uint64_t after = 0;
@@ -313,7 +393,7 @@ private:
           after = std::strtoull(query.c_str() + pos + 6, nullptr, 10);
         }
         if (cbs_.camera_frame(after, cam_frame) && valid_camera_frame(cam_frame, after)) {
-          sent_ok = send_camera_frame(c.fd, keep_alive, cam_frame);
+          sent_ok = send_camera_frame(c, keep_alive, cam_frame);
         } else {
           c.waiting_cam = true;
           c.cam_after = after;
@@ -322,28 +402,28 @@ private:
           return true;
         }
       } else {
-        sent_ok = send_response(c.fd, 404, "Not Found", "text/plain", "not found", 9, "", keep_alive);
+        sent_ok = send_response(c, 404, "Not Found", "text/plain", "not found", 9, "", keep_alive);
       }
     } else if (method == "POST") {
       if (path != "/api/command") {
-        sent_ok = send_response(c.fd, 404, "Not Found", "text/plain", "not found", 9, "", keep_alive);
+        sent_ok = send_response(c, 404, "Not Found", "text/plain", "not found", 9, "", keep_alive);
       } else {
         try {
           json::Value cmd = json::parse(body);
           std::string ack = cbs_.submit_command(cmd);
-          sent_ok = send_response(c.fd, 200, "OK", "application/json", ack.data(), ack.size(), "", keep_alive);
+          sent_ok = send_response(c, 200, "OK", "application/json", ack.data(), ack.size(), "", keep_alive);
         } catch (const std::exception &ex) {
           std::string err = "{\"ok\":false,\"error\":";
           json::append_escaped(err, ex.what());
           err += "}";
-          sent_ok = send_response(c.fd, 400, "Bad Request", "application/json", err.data(), err.size(), "", keep_alive);
+          sent_ok = send_response(c, 400, "Bad Request", "application/json", err.data(), err.size(), "", keep_alive);
         }
       }
     } else {
-      sent_ok = send_response(c.fd, 405, "Method Not Allowed", "text/plain", "method not allowed", 18, "", keep_alive);
+      sent_ok = send_response(c, 405, "Method Not Allowed", "text/plain", "method not allowed", 18, "", keep_alive);
     }
 
-    if (!sent_ok || !keep_alive) c.closed = true;
+    if (!sent_ok) c.closed = true;
     return true;
   }
 
@@ -355,23 +435,26 @@ private:
     char tmp[4096];
 
     while (!stop_.load(std::memory_order_acquire)) {
-      int lfd = listen_fd_.load();
-      if (lfd < 0) break;
+      if (listen_fd_ < 0) break;
 
       pfds.clear();
-      pfds.push_back({lfd, POLLIN, 0});
+      pfds.push_back({wake_fd_, POLLIN, 0});
+      pfds.push_back({listen_fd_, POLLIN, 0});
       bool any_cam_wait = false;
       for (const auto &c : clients) {
-        pfds.push_back({c.fd, POLLIN, 0});
+        short ev = POLLIN;
+        if (!c.out_buf.empty()) ev |= POLLOUT;
+        pfds.push_back({c.fd, ev, 0});
         if (c.waiting_cam) any_cam_wait = true;
       }
 
       int pr = ::poll(pfds.data(), pfds.size(), any_cam_wait ? 15 : 50);
       if (pr < 0 && errno != EINTR) break;
+      if (stop_.load(std::memory_order_acquire)) break;
 
-      if (pr > 0 && (pfds[0].revents & POLLIN)) {
+      if (pr > 0 && (pfds[1].revents & POLLIN)) {
         for (;;) {
-          int cfd = ::accept(lfd, nullptr, nullptr);
+          int cfd = ::accept(listen_fd_, nullptr, nullptr);
           if (cfd < 0) break;
           if (clients.size() >= kMaxClients) {
             ::close(cfd);
@@ -388,11 +471,14 @@ private:
         }
       }
 
-      const size_t n_polled = pfds.size() - 1;
+      auto now = std::chrono::steady_clock::now();
+      const size_t n_polled = pfds.size() - 2;
       for (size_t i = 0; i < n_polled; ++i) {
         auto &c = clients[i];
-        short rev = pfds[i + 1].revents;
-        if (rev & POLLIN) {
+        short rev = pfds[i + 2].revents;
+        if (rev & POLLOUT) flush_client(c);
+        if (!c.closed && !c.out_buf.empty() && now >= c.write_deadline) c.closed = true;
+        if (!c.closed && (rev & POLLIN)) {
           for (;;) {
             ssize_t n = ::recv(c.fd, tmp, sizeof(tmp), 0);
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
@@ -409,21 +495,20 @@ private:
         } else if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
           c.closed = true;
         }
-        while (!c.closed && !c.waiting_cam && process_one_request(c, cam_frame)) {
+        while (!c.closed && !c.waiting_cam && c.out_buf.empty() && process_one_request(c, cam_frame)) {
         }
       }
 
-      auto now = std::chrono::steady_clock::now();
       for (auto &c : clients) {
-        if (c.closed || !c.waiting_cam) continue;
+        if (c.closed || !c.waiting_cam || !c.out_buf.empty()) continue;
         if (cbs_.camera_frame(c.cam_after, cam_frame) && valid_camera_frame(cam_frame, c.cam_after)) {
-          bool ok = send_camera_frame(c.fd, c.cam_keep_alive, cam_frame);
+          bool ok = send_camera_frame(c, c.cam_keep_alive, cam_frame);
           c.waiting_cam = false;
-          if (!ok || !c.cam_keep_alive) c.closed = true;
+          if (!ok) c.closed = true;
         } else if (now >= c.cam_deadline) {
-          bool ok = send_response(c.fd, 204, "No Content", "application/octet-stream", nullptr, 0, "", c.cam_keep_alive);
+          bool ok = send_response(c, 204, "No Content", "application/octet-stream", nullptr, 0, "", c.cam_keep_alive);
           c.waiting_cam = false;
-          if (!ok || !c.cam_keep_alive) c.closed = true;
+          if (!ok) c.closed = true;
         }
       }
 
@@ -441,11 +526,16 @@ private:
 
     for (auto &c : clients)
       ::close(c.fd);
+    if (listen_fd_ >= 0) {
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+    }
   }
 
   std::string html_;
   GcsCallbacks cbs_;
-  std::atomic<int> listen_fd_{-1};
+  int listen_fd_ = -1;
+  int wake_fd_ = -1;
   std::atomic<bool> stop_{false};
   std::thread serve_thread_;
 };

@@ -623,8 +623,9 @@ public:
 
   void shutdown() {
     if (stop_.exchange(true)) return;
-    shm_.stop();
+    shm_.stop_consumers();
     if (worker_.joinable()) worker_.join();
+    shm_.stop();
   }
 
   PerceptionSnapshot snapshot() const {
@@ -794,7 +795,11 @@ private:
         }
         double t_off[3], q_off[4];
         shm_.get_lidar_tf(t_off, q_off);
-        Vec3 sensor_pos = {p_nav[0] + t_off[0], p_nav[1] + t_off[1], p_nav[2] + t_off[2]};
+        Vec3 sensor_pos = {
+            p_nav[0] + R[0] * t_off[0] + R[1] * t_off[1] + R[2] * t_off[2],
+            p_nav[1] + R[3] * t_off[0] + R[4] * t_off[1] + R[5] * t_off[2],
+            p_nav[2] + R[6] * t_off[0] + R[7] * t_off[1] + R[8] * t_off[2],
+        };
         {
           std::lock_guard<std::mutex> mlk(map_mu_);
           occ_map_.update_body(sensor_pos, R, p_nav, pts_body.data(), n, 3, 26.0, 4);

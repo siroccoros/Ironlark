@@ -17,6 +17,35 @@ if [ -z "${WEBOTS_HOME:-}" ]; then
 fi
 
 CXX="${CXX:-$(command -v clang++ || command -v g++)}"
+
+if [ "${1:-}" = "--sanitizers" ]; then
+  SAN_TMP="$(mktemp -d)"
+  trap 'rm -rf "$SAN_TMP"' EXIT
+  SAN_COMMON=(-std=c++20 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -pthread -I"$ROOT/autonomy" -I"$ROOT/sensing" -I"$ROOT/controllers")
+  if "$CXX" --version 2>&1 | grep -qi clang; then
+    SAN_COMMON+=(-Wno-unknown-warning-option -Wno-invalid-feature-combination)
+  fi
+  echo "build.sh: compiling ASan+UBSan and TSan gate binaries ($CXX)..."
+  "$CXX" "${SAN_COMMON[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all \
+    "$ROOT/tools/gate.cpp" "$ROOT/autonomy/math_kernels.cpp" \
+    -o "$SAN_TMP/ironlark-gate-asan" -lm -lrt -pthread -ldl &
+  p_asan=$!
+  "$CXX" "${SAN_COMMON[@]}" -fsanitize=thread \
+    "$ROOT/tools/gate.cpp" "$ROOT/autonomy/math_kernels.cpp" \
+    -o "$SAN_TMP/ironlark-gate-tsan" -lm -lrt -pthread -ldl &
+  p_tsan=$!
+  wait "$p_asan"
+  wait "$p_tsan"
+  echo "=== Running ASan + UBSan gate suite ==="
+  ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:halt_on_error=1 \
+    UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+    "$SAN_TMP/ironlark-gate-asan" --unit-only --root "$ROOT"
+  echo "=== Running TSan gate suite ==="
+  TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+    "$SAN_TMP/ironlark-gate-tsan" --unit-only --root "$ROOT"
+  exit 0
+fi
+
 COMMON=(-std=c++20 -O3 -DNDEBUG -march=native -ffunction-sections -fdata-sections -Wall -Wextra -Werror)
 if "$CXX" --version 2>&1 | grep -qi clang; then
   COMMON+=(-Wno-unknown-warning-option -Wno-invalid-feature-combination)

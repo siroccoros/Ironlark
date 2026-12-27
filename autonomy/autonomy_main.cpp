@@ -370,13 +370,7 @@ public:
   }
 
   std::string submit_command(const ironlark::json::Value &cmd) {
-    if (!cmd.is_obj() || !cmd.has("cmd") || !cmd.at("cmd").is_str()) {
-      throw std::runtime_error("Missing cmd field");
-    }
-    const std::string &kind = cmd.at("cmd").as_str();
-    if (kind != "goto" && kind != "explore" && kind != "mission" && kind != "hold" && kind != "rth" && kind != "land") {
-      throw std::runtime_error("Unknown supervisory command: " + kind);
-    }
+    const std::string &kind = ironlark::gcs::validate_supervisory_command(cmd);
     push_command(cmd);
     pilot_.event("OPERATOR_CMD", ironlark::json::dump(cmd));
     std::string ack = "{\"ok\":true,\"accepted\":";
@@ -788,14 +782,17 @@ public:
              static_cast<int>(visited.size()) - 1 < max_frontiers + 2)) &&
            ((pilot_.has_sim_time() ? pilot_.sim_time() : 0.0) - start_sim) < budget_s) {
       if (is_preempted()) return NavStatus::Preempted;
-      Vec3 pos = perception_.nav_pos();
-      auto snap = perception_.map_snapshot();
-      auto cands = snap.frontiers(bounds, pos, visited, 3.2);
-      set_active_frontiers(cands);
-
       std::optional<Vec3> target;
       bool target_relaxed = false;
       bool target_allow_unk = false;
+      {
+      Vec3 pos = perception_.nav_pos();
+      auto snap_sp = std::make_shared<ironlark::nav::OccupancyMap>();
+      perception_.map_snapshot_into(*snap_sp);
+      auto &snap = *snap_sp;
+      auto cands = snap.frontiers(bounds, pos, visited, 3.2);
+      set_active_frontiers(cands);
+
       auto vel = pilot_.ekf_vel_webots();
       double vx = vel ? (*vel)[0] : 0.0, vy = vel ? (*vel)[1] : 0.0;
       double v_spd = std::hypot(vx, vy);
@@ -825,7 +822,7 @@ public:
       std::optional<ironlark::traj::MapView> snap_view_opt;
       auto ensure_relaxed = [&] {
         if (!r_snap_opt) r_snap_opt = snap.relaxed_copy();
-        if (!snap_view_opt) snap_view_opt.emplace(snap);
+        if (!snap_view_opt) snap_view_opt.emplace(snap_sp);
       };
 
       if (!target && !scored.empty()) {
@@ -888,6 +885,7 @@ public:
             break;
           }
         }
+      }
       }
       if (!target) break;
 
@@ -1585,46 +1583,55 @@ int main(int argc, char **argv) {
         auto cmd_opt = exec_mgr.drain_latest_command();
         if (!cmd_opt) continue;
         const auto &cmd = *cmd_opt;
-        const std::string &kind = cmd.at("cmd").as_str();
-        if (kind == "mission") {
-          auto [res, _] = exec_mgr.execute_full_mission();
-          if (res == NavStatus::Reached) {
-            passed = true;
+        try {
+          const std::string &kind = ironlark::gcs::validate_supervisory_command(cmd);
+          if (kind == "mission") {
+            auto [res, _] = exec_mgr.execute_full_mission();
+            if (res == NavStatus::Reached) {
+              passed = true;
+              exec_mgr.write_report(run_dir, passed, error_msg);
+            }
+          } else if (kind == "goto") {
+            exec_mgr.ensure_airborne();
+            double gx = std::clamp(cmd.at("x").as_num(), -40.5, 40.5);
+            double gy = std::clamp(cmd.at("y").as_num(), -40.5, 40.5);
+            double gz = std::clamp((cmd.has("z") && !cmd.at("z").is_null()) ? cmd.at("z").as_num() : 2.2, 1.6, 3.2);
+            char det[48];
+            std::snprintf(det, sizeof(det), "(%.1f, %.1f)", gx, gy);
+            exec_mgr.set_phase("GOTO", det);
+            exec_mgr.fly_to_goal({gx, gy, gz}, true, 0.75, 90.0);
+          } else if (kind == "explore") {
+            exec_mgr.ensure_airborne();
+            double ax0 = std::clamp(cmd.at("x0").as_num(), -40.5, 40.5);
+            double ax1 = std::clamp(cmd.at("x1").as_num(), -40.5, 40.5);
+            double ay0 = std::clamp(cmd.at("y0").as_num(), -40.5, 40.5);
+            double ay1 = std::clamp(cmd.at("y1").as_num(), -40.5, 40.5);
+            Bounds3D b{std::min(ax0, ax1), std::max(ax0, ax1), std::min(ay0, ay1), std::max(ay0, ay1), 1.8, 2.7};
+            Vec3 center{0.5 * (b.x0 + b.x1), 0.5 * (b.y0 + b.y1), 2.2};
+            exec_mgr.set_phase("TRANSIT_TO_REGION");
+            NavStatus st = exec_mgr.fly_to_goal(center, true, 2.2, 80.0);
+            if (st != NavStatus::Preempted) {
+              exec_mgr.set_phase("EXPLORING_REGION");
+              exec_mgr.explore_region(b, 6, 90.0);
+            }
+          } else if (kind == "rth") {
+            if (!pilot.armed()) continue;
+            exec_mgr.set_phase("RETURNING_HOME");
+            NavStatus st = exec_mgr.fly_to_goal(brief.home, true, 0.6, 90.0);
+            if (st != NavStatus::Reached || exec_mgr.settle_over(brief.home, 4.5) != NavStatus::Reached) continue;
+            exec_mgr.land();
             exec_mgr.write_report(run_dir, passed, error_msg);
+          } else if (kind == "land") {
+            if (!pilot.armed()) continue;
+            exec_mgr.land();
+            exec_mgr.write_report(run_dir, passed, error_msg);
+          } else if (kind == "hold") {
+            exec_mgr.hold_loop();
           }
-        } else if (kind == "goto") {
-          exec_mgr.ensure_airborne();
-          double gx = std::clamp(cmd.at("x").as_num(), -40.5, 40.5);
-          double gy = std::clamp(cmd.at("y").as_num(), -40.5, 40.5);
-          double gz = std::clamp(cmd.has("z") ? cmd.at("z").as_num() : 2.2, 1.6, 3.2);
-          char det[48];
-          std::snprintf(det, sizeof(det), "(%.1f, %.1f)", gx, gy);
-          exec_mgr.set_phase("GOTO", det);
-          exec_mgr.fly_to_goal({gx, gy, gz}, true, 0.75, 90.0);
-        } else if (kind == "explore") {
-          exec_mgr.ensure_airborne();
-          Bounds3D b{
-              cmd.at("x0").as_num(), cmd.at("x1").as_num(), cmd.at("y0").as_num(), cmd.at("y1").as_num(), 1.8, 2.7};
-          Vec3 center{0.5 * (b.x0 + b.x1), 0.5 * (b.y0 + b.y1), 2.2};
-          exec_mgr.set_phase("TRANSIT_TO_REGION");
-          NavStatus st = exec_mgr.fly_to_goal(center, true, 2.2, 80.0);
-          if (st != NavStatus::Preempted) {
-            exec_mgr.set_phase("EXPLORING_REGION");
-            exec_mgr.explore_region(b, 6, 90.0);
+        } catch (const std::exception &ex) {
+          if (!g_shutdown.load(std::memory_order_acquire)) {
+            exec_mgr.set_phase("CMD_ERROR", ex.what());
           }
-        } else if (kind == "rth") {
-          if (!pilot.armed()) continue;
-          exec_mgr.set_phase("RETURNING_HOME");
-          NavStatus st = exec_mgr.fly_to_goal(brief.home, true, 0.6, 90.0);
-          if (st != NavStatus::Reached || exec_mgr.settle_over(brief.home, 4.5) != NavStatus::Reached) continue;
-          exec_mgr.land();
-          exec_mgr.write_report(run_dir, passed, error_msg);
-        } else if (kind == "land") {
-          if (!pilot.armed()) continue;
-          exec_mgr.land();
-          exec_mgr.write_report(run_dir, passed, error_msg);
-        } else if (kind == "hold") {
-          exec_mgr.hold_loop();
         }
       }
     }

@@ -21,6 +21,8 @@ from worlds import generate  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "tests"))
 import flight_smoke  # noqa: E402
+import mission_eval  # noqa: E402
+import motion_quality  # noqa: E402
 
 loader = SourceFileLoader("launcher", str(ROOT / "ironlark"))
 launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader("launcher", loader))
@@ -250,6 +252,168 @@ class Flight(unittest.TestCase):
         truth = self.trajectory()
         with self.assertRaisesRegex(RuntimeError, "clock mismatch"):
             flight_smoke.judge(truth, truth[-1]["time"] + 2.0)
+
+    def test_instance_endpoint_port(self):
+        self.assertEqual(flight_smoke.endpoint_for_instance(0), "tcp:127.0.0.1:5760")
+        self.assertEqual(flight_smoke.endpoint_for_instance(3), "tcp:127.0.0.1:5790")
+        self.assertEqual(flight_smoke.endpoint_for_instance(3, "tcp:127.0.0.1:6000"), "tcp:127.0.0.1:6000")
+
+
+class MissionEval(unittest.TestCase):
+    def _fixture(self):
+        sim_meta = {"interior_box": {"x": [10.0, 30.0], "y": [-8.0, 8.0], "z": [0.0, 5.0]}}
+        truth = []
+        # 0..2s takeoff at (0,0), 2..12s fly into interior x=0->22 and sway y=-2..+2, 12..18s return & land at (0,0)
+        for i in range(181):
+            t = round(i * 0.1, 1)
+            if t < 2.0:
+                x, y, z = 0.0, 0.0, 0.05 + 1.075 * t
+            elif t < 12.0:
+                u = (t - 2.0) / 10.0
+                x = 22.0 * u
+                y = 2.5 * math.sin(u * math.pi * 2.0)
+                z = 2.2
+            elif t < 16.0:
+                u = (t - 12.0) / 4.0
+                x = 22.0 * (1.0 - u)
+                y = 0.0
+                z = 2.2
+            else:
+                u = (t - 16.0) / 2.0
+                x, y, z = 0.0, 0.0, max(0.05, 2.2 * (1.0 - u))
+            denied = x >= 10.0
+            truth.append(
+                {
+                    "time": t,
+                    "position": [x, y, z],
+                    "velocity": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "orientation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.99],
+                    "gps_denied": denied,
+                    "contacts": [],
+                }
+            )
+        lio = [{"time": s["time"], "position": [s["position"][0] + 0.03, s["position"][1], s["position"][2]]} for s in truth]
+        report = {
+            "passed": True,
+            "frontiers_visited": 2,
+            "interior_free_volume_m3": 240.0,
+            "gps_lost_observed": True,
+            "ekf_source_switches": [{"sim_time": 6.5, "source": 2}, {"sim_time": 14.5, "source": 1}],
+        }
+        return truth, lio, report, sim_meta
+
+    def test_lio_error_against_truth(self):
+        truth, lio, _, _ = self._fixture()
+        rmse, mx = mission_eval.lio_error_against_truth(truth, lio)
+        self.assertAlmostEqual(rmse, 0.03, places=3)
+        self.assertAlmostEqual(mx, 0.03, places=3)
+        self.assertEqual(mission_eval.lio_error_against_truth([], lio), (None, None))
+
+    def test_judge_mission_passes(self):
+        truth, lio, report, sim_meta = self._fixture()
+        res = mission_eval.judge_mission(truth, lio, report, sim_meta)
+        self.assertGreaterEqual(res["interior_travel_m"], 15.0)
+        self.assertEqual(res["ekf_source_switches"], 2)
+        self.assertLessEqual(res["return_home_error_m"], 0.1)
+
+    def test_judge_mission_rejects_faults(self):
+        truth, lio, report, sim_meta = self._fixture()
+        with self.assertRaisesRegex(RuntimeError, "critical fault"):
+            mission_eval.judge_mission(truth, lio, report, sim_meta, status_texts=["EKF Failsafe"])
+
+        bad_flip = [dict(s, orientation=[1, 0, 0, 0, 1, 0, 0, 0, 0.1]) if i == 50 else s for i, s in enumerate(truth)]
+        with self.assertRaisesRegex(RuntimeError, "flipped or crashed"):
+            mission_eval.judge_mission(bad_flip, lio, report, sim_meta)
+
+        with self.assertRaisesRegex(RuntimeError, "Source Set 2"):
+            mission_eval.judge_mission(truth, lio, report | {"ekf_source_switches": [{"source": 1}]}, sim_meta)
+
+        bad_lio = [{"time": s["time"], "position": [s["position"][0] + 1.5, s["position"][1], s["position"][2]]} for s in truth]
+        with self.assertRaisesRegex(RuntimeError, "Odometry accuracy"):
+            mission_eval.judge_mission(truth, bad_lio, report, sim_meta)
+
+        bad_home = truth[:-1] + [dict(truth[-1], position=[3.0, 0.0, 0.05])]
+        with self.assertRaisesRegex(RuntimeError, "return to home pad"):
+            mission_eval.judge_mission(bad_home, lio, report, sim_meta)
+
+
+class MotionQuality(unittest.TestCase):
+    def test_merge_takes_worst_safety_and_mean_other(self):
+        r1 = {
+            "airborne_contacts": 0,
+            "min_clearance_m": 1.8,
+            "min_upright_cos": 0.99,
+            "lio_rmse_m": 0.06,
+            "speed_moving_mean": 1.2,
+            "airborne_s": 80.0,
+            "mission_passed": 1,
+            "stops": [{"overshoot_m": 0.02}],
+        }
+        r2 = {
+            "airborne_contacts": 2,
+            "min_clearance_m": 1.1,
+            "min_upright_cos": 0.94,
+            "lio_rmse_m": 0.14,
+            "speed_moving_mean": 1.6,
+            "airborne_s": 90.0,
+            "mission_passed": 0,
+            "stops": [{"overshoot_m": 0.05}],
+        }
+        merged = motion_quality.merge([r1, r2])
+        self.assertEqual(merged["repeats"], 2)
+        self.assertEqual(merged["airborne_contacts"], 2)
+        self.assertEqual(merged["min_clearance_m"], 1.1)
+        self.assertEqual(merged["min_upright_cos"], 0.94)
+        self.assertEqual(merged["lio_rmse_m"], 0.14)
+        self.assertEqual(merged["mission_passed"], 0)
+        self.assertAlmostEqual(merged["speed_moving_mean"], 1.4, places=3)
+        self.assertAlmostEqual(merged["airborne_s"], 85.0, places=3)
+        self.assertNotIn("stops", merged)
+
+    def test_measure_on_synthetic_run(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            truth_lines = []
+            for i in range(60):
+                t = round(i * 0.1, 1)
+                z = 2.2 if 5 <= i <= 50 else 0.05
+                x = max(0.0, (i - 5) * 0.15) if i <= 50 else 6.75
+                truth_lines.append(
+                    json.dumps(
+                        {
+                            "time": t,
+                            "position": [x, 0.0, z],
+                            "velocity": [1.5 if 5 <= i <= 50 else 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                            "orientation": [1, 0, 0, 0, 1, 0, 0, 0, 0.995],
+                            "gps_denied": False,
+                            "contacts": [],
+                        }
+                    )
+                )
+            (run / "ground_truth.jsonl").write_text("\n".join(truth_lines) + "\n")
+            (run / "telemetry.jsonl").write_text("")
+            (run / "autonomy_report.json").write_text(json.dumps({"events": [], "timing": {}}))
+            (run / "world-obstacles.json").write_text(
+                json.dumps(
+                    {
+                        "primitives": [
+                            {
+                                "type": "box",
+                                "name": "wall",
+                                "t": [3.0, 4.0, 2.0],
+                                "R": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                                "size": [1.0, 1.0, 4.0],
+                            }
+                        ]
+                    }
+                )
+            )
+            m = motion_quality.measure(run)
+            self.assertEqual(m["airborne_contacts"], 0)
+            self.assertGreater(m["min_clearance_m"], 3.0)
+            self.assertGreater(m["airborne_s"], 4.0)
 
 
 class WorldGen(unittest.TestCase):

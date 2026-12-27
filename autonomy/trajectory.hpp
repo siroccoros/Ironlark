@@ -913,7 +913,8 @@ inline std::shared_ptr<Trajectory> build(const std::vector<Vec3> &poly, const St
       control_points_into(poly2, radii, ctrl);
       Vec3 hit_pt{0, 0, 0};
       int hit = -1;
-      if (view != nullptr) {
+      Geometry geo;
+      if (it > 0 && view != nullptr) {
         int n_sp = spline_points_flat(ctrl, sc.spline_flat);
         if (n_sp > 0) {
           const auto &occ = *view->map;
@@ -923,7 +924,6 @@ inline std::shared_ptr<Trajectory> build(const std::vector<Vec3> &poly, const St
           if (hit >= 0) hit_pt = {sc.spline_flat[hit * 3], sc.spline_flat[hit * 3 + 1], sc.spline_flat[hit * 3 + 2]};
         }
       }
-      Geometry geo;
       if (hit < 0) {
         geo = geometry(ctrl);
         if (view != nullptr) hit = first_collision(*view, geo.P, allow_unknown);

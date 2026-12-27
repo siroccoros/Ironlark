@@ -8,6 +8,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -244,9 +245,9 @@ struct MavMsg {
     return std::string(u.status.text, n);
   }
 
-  std::string to_json_line() const {
-    std::string s;
-    s.reserve(256);
+  void append_json_line(std::string &s) const {
+    s.clear();
+    if (s.capacity() < 256) s.reserve(256);
     s += "{\"mavpackettype\":";
     auto f_num = [&](const char *k, double v) {
       s += ",\"";
@@ -394,6 +395,11 @@ struct MavMsg {
         break;
     }
     s += "}\n";
+  }
+
+  std::string to_json_line() const {
+    std::string s;
+    append_json_line(s);
     return s;
   }
 };
@@ -403,8 +409,14 @@ public:
   uint8_t target_system = 1;
   uint8_t target_component = 1;
 
-  MavTcpConn() = default;
-  ~MavTcpConn() { close_sock(); }
+  MavTcpConn() { wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); }
+  ~MavTcpConn() {
+    close_sock();
+    if (wake_fd_ >= 0) {
+      ::close(wake_fd_);
+      wake_fd_ = -1;
+    }
+  }
 
   bool connect_endpoint(const std::string &endpoint) {
     // Expect "tcp:host:port"
@@ -437,26 +449,51 @@ public:
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    fd_ = fd;
+    {
+      std::lock_guard<std::mutex> lk(tx_mu_);
+      if (fd_ >= 0) ::close(fd_);
+      fd_ = fd;
+      stop_.store(false, std::memory_order_release);
+      open_.store(true, std::memory_order_release);
+    }
+    if (wake_fd_ >= 0) {
+      uint64_t drain = 0;
+      ssize_t ign = ::read(wake_fd_, &drain, sizeof(drain));
+      (void)ign;
+    }
     buf_.clear();
     buf_head_ = 0;
     buf_.reserve(32768);
     return true;
   }
 
-  void close_sock() {
-    int fd = fd_.exchange(-1);
-    if (fd >= 0) {
-      ::shutdown(fd, SHUT_RDWR);
-      ::close(fd);
+  // Wake any thread blocked in poll()/recv_msg()/send_v1() without closing fd_ concurrently.
+  void request_stop() {
+    stop_.store(true, std::memory_order_release);
+    open_.store(false, std::memory_order_release);
+    if (wake_fd_ >= 0) {
+      uint64_t one = 1;
+      ssize_t ign = ::write(wake_fd_, &one, sizeof(one));
+      (void)ign;
     }
   }
 
-  bool is_open() const { return fd_.load() >= 0; }
+  // Must be called only after the reader thread (if any) has been joined.
+  void close_sock() {
+    request_stop();
+    std::lock_guard<std::mutex> lk(tx_mu_);
+    if (fd_ >= 0) {
+      ::shutdown(fd_, SHUT_RDWR);
+      ::close(fd_);
+      fd_ = -1;
+    }
+  }
+
+  bool is_open() const { return open_.load(std::memory_order_acquire); }
 
   bool send_v1(uint8_t msgid, const void *payload, uint8_t plen) {
-    int fd = fd_.load();
-    if (fd < 0) return false;
+    std::lock_guard<std::mutex> lk(tx_mu_);
+    if (stop_.load(std::memory_order_acquire) || fd_ < 0) return false;
     int ce = crc_extra_for(msgid);
     if (ce < 0) return false;
     uint8_t pkt[280];
@@ -474,12 +511,16 @@ public:
     size_t total = static_cast<size_t>(8 + plen);
     size_t sent = 0;
     while (sent < total) {
-      ssize_t n = ::send(fd, pkt + sent, total - sent, MSG_NOSIGNAL);
+      if (stop_.load(std::memory_order_acquire)) return false;
+      ssize_t n = ::send(fd_, pkt + sent, total - sent, MSG_NOSIGNAL);
       if (n > 0) {
         sent += static_cast<size_t>(n);
-      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-        struct pollfd pfd{fd, POLLOUT, 0};
-        if (::poll(&pfd, 1, 200) <= 0) return false;
+      } else if (n < 0 && errno == EINTR) {
+        continue;
+      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        struct pollfd pfds[2] = {{fd_, POLLOUT, 0}, {wake_fd_, POLLIN, 0}};
+        nfds_t nfds = (wake_fd_ >= 0) ? 2 : 1;
+        if (::poll(pfds, nfds, 200) <= 0 || stop_.load(std::memory_order_acquire)) return false;
       } else {
         return false;
       }
@@ -513,19 +554,20 @@ public:
 
 private:
   int fill(int timeout_ms) {
-    int fd = fd_.load();
-    if (fd < 0) return -1;
+    if (stop_.load(std::memory_order_acquire) || fd_ < 0) return -1;
     if (timeout_ms > 0) {
-      struct pollfd pfd{fd, POLLIN, 0};
-      int pr = ::poll(&pfd, 1, timeout_ms);
+      struct pollfd pfds[2] = {{fd_, POLLIN, 0}, {wake_fd_, POLLIN, 0}};
+      nfds_t nfds = (wake_fd_ >= 0) ? 2 : 1;
+      int pr = ::poll(pfds, nfds, timeout_ms);
       if (pr == 0) return 0;
       if (pr < 0) return (errno == EINTR) ? 0 : -1;
-      if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      if (stop_.load(std::memory_order_acquire) || (nfds == 2 && (pfds[1].revents & POLLIN))) return -1;
+      if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
         // Still try recv to drain buffered bytes before reporting EOF
       }
     }
     uint8_t tmp[16384];
-    ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+    ssize_t n = ::recv(fd_, tmp, sizeof(tmp), 0);
     if (n > 0) {
       if (buf_head_ > 0) {
         if (buf_head_ == buf_.size()) {
@@ -638,12 +680,20 @@ private:
             return true;
           }
         } else {
+          if (pos + total < n && buf_[pos + total] != 0xFE && buf_[pos + total] != 0xFD) {
+            ++pos;
+            continue;
+          }
           pos += total;
         }
       } else if (stx == 0xFD) {
         if (n - pos < 12) break;
         uint8_t plen = buf_[pos + 1];
         uint8_t incompat = buf_[pos + 2];
+        if ((incompat & ~0x01u) != 0) {
+          ++pos;
+          continue;
+        }
         size_t sig_len = (incompat & 0x01) ? 13 : 0;
         size_t total = 12 + plen + sig_len;
         if (n - pos < total) break;
@@ -664,6 +714,10 @@ private:
             return true;
           }
         } else {
+          if (pos + total < n && buf_[pos + total] != 0xFE && buf_[pos + total] != 0xFD) {
+            ++pos;
+            continue;
+          }
           pos += total;
         }
       } else {
@@ -674,7 +728,11 @@ private:
     return false;
   }
 
-  std::atomic<int> fd_{-1};
+  std::mutex tx_mu_;
+  int fd_ = -1;
+  int wake_fd_ = -1;
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> open_{false};
   uint8_t seq_ = 0;
   std::vector<uint8_t> buf_;
   size_t buf_head_ = 0;
@@ -851,8 +909,10 @@ public:
       std::vector<MavMsg> msgs;
       if (reader_started_) {
         std::unique_lock<std::mutex> lk(msg_mu_);
-        msg_cond_.wait_for(lk, std::chrono::milliseconds(50),
-                           [&] { return seq_ > since || closing_.load(std::memory_order_acquire) || aborted(); });
+        msg_cond_.wait_for(lk, std::chrono::milliseconds(50), [&] {
+          return seq_ > since || closing_.load(std::memory_order_acquire) ||
+                 disconnected_.load(std::memory_order_acquire) || aborted();
+        });
         if (!recent_.empty() && recent_.front().first > since + 1) {
           since = recent_.front().first - 1;
         }
@@ -865,6 +925,10 @@ public:
         MavMsg m;
         int r = conn_.recv_msg(m, 0);
         if (r == 0) r = conn_.recv_msg(m, 30);
+        if (r < 0) {
+          disconnected_.store(true, std::memory_order_release);
+          throw std::runtime_error("MAVLink disconnected while waiting for: " + desc);
+        }
         if (r > 0) {
           handle_msg(m);
           msgs.push_back(m);
@@ -876,6 +940,9 @@ public:
       }
       for (const auto &m : msgs) {
         if (pred(m)) return m;
+      }
+      if (disconnected_.load(std::memory_order_acquire) || closing_.load(std::memory_order_acquire)) {
+        throw std::runtime_error("MAVLink disconnected while waiting for: " + desc);
       }
       if (tick && has_sim_time()) {
         double now_sim = sim_time();
@@ -1098,9 +1165,10 @@ public:
 
   void close() {
     if (closing_.exchange(true)) return;
+    conn_.request_stop();
     msg_cond_.notify_all();
-    conn_.close_sock();
     if (reader_.joinable()) reader_.join();
+    conn_.close_sock();
     std::lock_guard<std::mutex> lk(log_mu_);
     if (log_fp_) {
       std::fflush(log_fp_);
@@ -1139,7 +1207,8 @@ private:
       if (r < 0) {
         if (!closing_.load(std::memory_order_acquire)) {
           std::fprintf(stderr, "MavlinkPilot: TCP connection closed or lost\n");
-          conn_.close_sock();
+          disconnected_.store(true, std::memory_order_release);
+          conn_.request_stop();
           msg_cond_.notify_all();
         }
         break;
@@ -1175,9 +1244,11 @@ private:
       }
     }
     if (log_fp_) {
-      std::string line = msg.to_json_line();
       std::lock_guard<std::mutex> lk(log_mu_);
-      if (log_fp_) std::fwrite(line.data(), 1, line.size(), log_fp_);
+      if (log_fp_) {
+        msg.append_json_line(log_line_);
+        std::fwrite(log_line_.data(), 1, log_line_.size(), log_fp_);
+      }
     }
     switch (msg.msgid) {
       case 0:
@@ -1238,10 +1309,12 @@ private:
 
   std::optional<double> median_clock_offset_locked() const {
     if (clock_offsets_.empty()) return std::nullopt;
-    std::vector<double> v(clock_offsets_.begin(), clock_offsets_.end());
-    size_t mid = v.size() / 2;
-    std::nth_element(v.begin(), v.begin() + static_cast<ptrdiff_t>(mid), v.end());
-    return v[mid];
+    double buf[64];
+    size_t n = std::min<size_t>(clock_offsets_.size(), 64);
+    for (size_t i = 0; i < n; ++i) buf[i] = clock_offsets_[i];
+    size_t mid = n / 2;
+    std::nth_element(buf, buf + mid, buf + n);
+    return buf[mid];
   }
 
   std::string endpoint_;
@@ -1256,6 +1329,7 @@ private:
   std::mutex log_mu_;
   FILE *log_fp_ = nullptr;
   std::vector<char> log_buf_;
+  std::string log_line_;
 
   mutable std::mutex event_mu_;
   std::vector<EventEntry> events_;
@@ -1281,6 +1355,7 @@ private:
 
   bool reader_started_ = false;
   std::atomic<bool> closing_{false};
+  std::atomic<bool> disconnected_{false};
   std::thread reader_;
   mutable std::mutex msg_mu_;
   std::condition_variable msg_cond_;

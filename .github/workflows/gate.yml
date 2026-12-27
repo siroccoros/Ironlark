@@ -57,6 +57,12 @@ jobs:
       - name: Run C++20 fast gate (ELF64, firewall, unit tests, fuzzers, microbenchmarks)
         run: ./tools/ironlark-gate --fast --ci
 
+      - name: Verify gate catches planted faults
+        run: ./tools/ironlark-gate --verify-checks
+
+      - name: Run ASan + UBSan + TSan unit & concurrency fuzzer gate
+        run: ./build.sh --sanitizers
+
       - name: Run world generator & mission evaluator checks
         run: python3 -m unittest tests/test_checks.py
 

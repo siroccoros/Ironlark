@@ -467,7 +467,14 @@ def flight(
                     mission = subprocess.Popen(mcmd, env=env, start_new_session=True)
                 else:
                     mission = subprocess.Popen(
-                        [py, str(ROOT / "tests/flight_smoke.py"), "--output", str(run / "result.json")],
+                        [
+                            py,
+                            str(ROOT / "tests/flight_smoke.py"),
+                            "--output",
+                            str(run / "result.json"),
+                            "--instance",
+                            str(instance),
+                        ],
                         env=env,
                         start_new_session=True,
                     )

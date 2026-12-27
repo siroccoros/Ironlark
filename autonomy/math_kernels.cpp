@@ -256,7 +256,7 @@ void LioTree::query_knn(double qx, double qy, double qz, int k, int *out_idx) co
   int best_i[8];
   for (int i = 0; i < k; ++i) {
     best_d2[i] = 1e30;
-    best_i[i] = 0;
+    best_i[i] = -1;
   }
   double worst = 1e30;
   int found = 0;
@@ -702,8 +702,29 @@ void occ_update_body(float *grid, int nx, int ny, int nz, const double origin[3]
 void occ_inflate(const float *grid, uint8_t *out, int nx, int ny, int nz, int rz, const int32_t *xy_offsets,
                  int n_offsets) {
   const size_t nxy = static_cast<size_t>(nx) * ny;
-  if (nz <= 0 || nz > 64) {
-    std::memset(out, 0, nxy * static_cast<size_t>(std::max(0, nz)));
+  if (nz <= 0) return;
+  const int rz_eff = std::min(std::max(0, rz), nz - 1);
+  if (nz > 64) {
+    std::memset(out, 0, nxy * static_cast<size_t>(nz));
+    for (int x = 0; x < nx; ++x) {
+      for (int y = 0; y < ny; ++y) {
+        const float *col = grid + (static_cast<size_t>(x) * ny + y) * nz;
+        for (int z = 0; z < nz; ++z) {
+          if (!(col[z] > 0.7f)) continue;
+          const int z_lo = std::max(0, z - rz_eff);
+          const int z_hi = std::min(nz - 1, z + rz_eff);
+          for (int k = 0; k < n_offsets; ++k) {
+            const int tx = x + xy_offsets[k * 2 + 0];
+            const int ty = y + xy_offsets[k * 2 + 1];
+            if (static_cast<unsigned>(tx) >= static_cast<unsigned>(nx) ||
+                static_cast<unsigned>(ty) >= static_cast<unsigned>(ny))
+              continue;
+            uint8_t *dst = out + (static_cast<size_t>(tx) * ny + ty) * nz;
+            for (int tz = z_lo; tz <= z_hi; ++tz) dst[tz] = 1;
+          }
+        }
+      }
+    }
     return;
   }
 
@@ -732,7 +753,7 @@ void occ_inflate(const float *grid, uint8_t *out, int nx, int ny, int nz, int rz
       if (!m) continue;
       any = true;
       uint64_t zd = m;
-      for (int dz = 1; dz <= rz; ++dz)
+      for (int dz = 1; dz <= rz_eff; ++dz)
         zd |= (m << dz) | (m >> dz);
       pdst[y] = zd & z_mask;
     }

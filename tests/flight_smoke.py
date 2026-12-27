@@ -61,8 +61,9 @@ def judge(truth, autopilot_seconds):
 
 
 class Flight:
-    def __init__(self, output):
+    def __init__(self, output, endpoint="tcp:127.0.0.1:5760"):
         self.output = output
+        self.endpoint = endpoint
         self.connection = None
         self.messages = {}
         self.events = []
@@ -142,12 +143,12 @@ class Flight:
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
             try:
-                self.connection = _mavlink.mavlink_connection("tcp:127.0.0.1:5760", source_system=255, retries=0)
+                self.connection = _mavlink.mavlink_connection(self.endpoint, source_system=255, retries=0)
                 break
             except OSError:
                 time.sleep(0.5)
         if self.connection is None:
-            raise RuntimeError("SITL did not expose MAVLink on loopback port 5760")
+            raise RuntimeError(f"SITL did not expose MAVLink on {self.endpoint}")
         heartbeat = self.wait("autopilot heartbeat", lambda m: m.get_type() == "HEARTBEAT", 45)
         self.connection.target_system = heartbeat.get_srcSystem()
         self.connection.target_component = heartbeat.get_srcComponent()
@@ -224,11 +225,17 @@ class Flight:
             self.connection.close()
 
 
+def endpoint_for_instance(instance=0, mavlink=None):
+    return mavlink if mavlink else f"tcp:127.0.0.1:{5760 + 10 * instance}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--instance", type=int, default=0)
+    parser.add_argument("--mavlink", default=None)
     args = parser.parse_args()
-    flight = Flight(args.output)
+    flight = Flight(args.output, endpoint=endpoint_for_instance(args.instance, args.mavlink))
     report = {"passed": False, "estimator": "EKF3", "position_source": "simulated GPS"}
     try:
         report["measurements"] = flight.execute()
