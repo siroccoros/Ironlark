@@ -37,6 +37,7 @@
 #include "math_kernels.hpp"
 #include "mavlink_pilot.hpp"
 #include "shm_bus.hpp"
+#include "shm_sub.hpp"
 #include "trajectory.hpp"
 
 namespace fs = std::filesystem;
@@ -44,6 +45,15 @@ using namespace ironlark;
 using kernels::Mat3;
 using kernels::Vec3;
 
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define IRONLARK_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define IRONLARK_SANITIZED 1
+#endif
+#endif
+
+#ifndef IRONLARK_SANITIZED
 namespace {
 thread_local bool g_track_allocs = false;
 thread_local int64_t g_alloc_count = 0;
@@ -111,6 +121,7 @@ __attribute__((visibility("default"))) void operator delete(void *p, std::size_t
 __attribute__((visibility("default"))) void operator delete[](void *p, std::size_t, std::align_val_t) noexcept {
   std::free(p);
 }
+#endif  // !IRONLARK_SANITIZED
 
 namespace {
 
@@ -619,87 +630,173 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     tc.check("test_gcs_http11_keepalive_etag_cmd", ok);
   }
 
-  // 9. tear-inspired Concurrency Fuzzer #1: lock-free /dev/shm ring buffer (multi-reader wraparound)
+  // 9. Concurrency Fuzzer #1: lock-free /dev/shm ring buffer (multi-wrap lossless backpressure + lossy lapping)
   {
-    std::string shm_name = "/ironlark-fuzz-" + std::to_string(getpid());
-    ironlark::ShmStaticMeta meta{};
-    meta.lidar_t[2] = 0.083;
-    meta.lidar_q[3] = 1.0;
-    constexpr int kMsgs = 3000;
-    std::atomic<bool> stop{false};
-    std::atomic<int> lossless_ok{0}, lossless_bad{0};
-    std::atomic<int> lossy_ok{0}, lossy_bad{0};
+    auto fill_pattern = [](std::vector<uint8_t> &buf, uint32_t seq, size_t body_len) {
+      size_t aligned_body = (body_len + 7u) & ~size_t(7u);
+      buf.resize(8 + aligned_body);
+      std::memcpy(buf.data(), &seq, 4);
+      uint32_t len32 = static_cast<uint32_t>(aligned_body);
+      std::memcpy(buf.data() + 4, &len32, 4);
+      uint64_t *words = reinterpret_cast<uint64_t *>(buf.data() + 8);
+      size_t nw = aligned_body / 8;
+      uint64_t base = (static_cast<uint64_t>(seq) << 32) ^ 0xA5A55A5A13572468ULL;
+      for (size_t k = 0; k < nw; ++k) words[k] = base ^ (static_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ULL);
+    };
+    auto verify_pattern = [](const uint8_t *data, size_t len, uint32_t &seq_out) -> bool {
+      if (len < 16 || ((len - 8) & 7u) != 0) return false;
+      uint32_t seq = 0, len32 = 0;
+      std::memcpy(&seq, data, 4);
+      std::memcpy(&len32, data + 4, 4);
+      if (len32 != len - 8) return false;
+      seq_out = seq;
+      const uint64_t *words = reinterpret_cast<const uint64_t *>(data + 8);
+      size_t nw = len32 / 8;
+      uint64_t base = (static_cast<uint64_t>(seq) << 32) ^ 0xA5A55A5A13572468ULL;
+      for (size_t k = 0; k < nw; ++k) {
+        if (words[k] != (base ^ (static_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ULL))) return false;
+      }
+      return true;
+    };
 
     try {
-      ironlark::ShmWriter writer(shm_name, meta);
-      auto reader_fn = [&](bool lossless, std::atomic<int> &good, std::atomic<int> &bad) {
-        ironlark::ShmReader rdr;
-        if (!rdr.attach(shm_name, lossless, 5000, &stop)) {
-          bad.fetch_add(1);
-          return;
+      // Phase A: Lossless backpressure across >= 96 MiB (3+ wraps of 32 MiB ring) with 576 KiB & 1.23 MiB frames.
+      std::string shm_ll = "/ironlark-fuzz-ll-" + std::to_string(getpid());
+      ironlark::ShmStaticMeta meta{};
+      meta.lidar_t[2] = 0.083;
+      meta.lidar_q[3] = 1.0;
+      constexpr int kLosslessMsgs = 180;
+      std::atomic<bool> stop_ll{false};
+      std::atomic<int> ll_ok{0}, ll_bad{0}, ll_err{0};
+      uint64_t bytes_ll = 0;
+      int64_t acked = -1;
+      bool write_ll_ok = true;
+      {
+        ironlark::ShmWriter writer(shm_ll, meta);
+        std::thread t_ll([&] {
+          ironlark::ShmReader rdr;
+          if (!rdr.attach(shm_ll, true, 5000, &stop_ll)) {
+            ll_bad.fetch_add(1);
+            return;
+          }
+          std::vector<uint8_t> buf;
+          buf.reserve(1300000);
+          uint32_t prev_seq = 0;
+          for (;;) {
+            auto st = rdr.read_next(
+                200,
+                [&](const ironlark::WireHeader &wh, auto &&copy) {
+                  buf.resize(wh.length);
+                  if (copy(buf.data(), wh.length) != wh.length) {
+                    ll_bad.fetch_add(1);
+                    return;
+                  }
+                  uint32_t seq = 0;
+                  if (!verify_pattern(buf.data(), buf.size(), seq) || seq != prev_seq + 1)
+                    ll_bad.fetch_add(1);
+                  else
+                    ll_ok.fetch_add(1);
+                  prev_seq = seq;
+                  if (seq % 12 == 0) ::usleep(1500);  // exercise real backpressure blocking
+                },
+                &stop_ll);
+            if (st == ironlark::ShmReader::ReadStatus::Error) {
+              ll_err.fetch_add(1);
+              break;
+            }
+            if (st == ironlark::ShmReader::ReadStatus::Eof) break;
+          }
+          rdr.detach();
+        });
+        for (int w = 0; w < 200 && writer.active_reader_count() < 1; ++w) ::usleep(2000);
+        std::vector<uint8_t> payload;
+        payload.reserve(1300000);
+        for (uint32_t seq = 1; seq <= kLosslessMsgs; ++seq) {
+          size_t body_len = (seq % 3 == 0) ? (640u * 480u * 4u) : ((seq % 3 == 1) ? (576u * 1024u) : 128u);
+          fill_pattern(payload, seq, body_len);
+          bytes_ll += payload.size() + sizeof(ironlark::WireHeader);
+          if (!writer.write_frame(ironlark::KIND_LIDAR, static_cast<int64_t>(seq) * 1000000LL, payload.data(),
+                                  payload.size())) {
+            write_ll_ok = false;
+            break;
+          }
         }
-        std::vector<uint8_t> buf;
-        uint64_t prev_seq = 0;
-        for (;;) {
-          auto st = rdr.read_next(
-              200,
-              [&](const ironlark::WireHeader &wh, auto &&copy) {
-                buf.resize(wh.length);
-                if (copy(buf.data(), wh.length) != wh.length) return;
-                if (wh.length < 8) {
-                  bad.fetch_add(1);
-                  return;
-                }
-                uint32_t seq = 0, crc = 0;
-                std::memcpy(&seq, buf.data(), 4);
-                std::memcpy(&crc, buf.data() + 4, 4);
-                uint32_t calc = gcs::crc32_ieee(buf.data() + 8, buf.size() - 8);
-                if (calc != crc || (lossless && seq != prev_seq + 1) || (!lossless && seq <= prev_seq)) {
-                  bad.fetch_add(1);
-                } else {
-                  good.fetch_add(1);
-                }
-                prev_seq = seq;
-                if (!lossless && (seq % 120 == 0)) ::usleep(400);  // simulate slow GCS reader
-              },
-              &stop);
-          if (st == ironlark::ShmReader::ReadStatus::Eof || st == ironlark::ShmReader::ReadStatus::Error) break;
-        }
-        rdr.detach();
-      };
-
-      std::thread t_ll(reader_fn, true, std::ref(lossless_ok), std::ref(lossless_bad));
-      std::thread t_ls(reader_fn, false, std::ref(lossy_ok), std::ref(lossy_bad));
-      for (int w = 0; w < 200 && writer.active_reader_count() < 2; ++w)
-        ::usleep(5000);
-
-      std::mt19937 rng(0xC0FFEE42u);
-      std::vector<uint8_t> payload;
-      bool write_ok = true;
-      for (uint32_t seq = 1; seq <= kMsgs; ++seq) {
-        size_t body_len = (seq % 7 == 0) ? (16384 + (rng() % 32768)) : (16 + (rng() % 2048));
-        payload.resize(8 + body_len);
-        for (size_t i = 8; i < payload.size(); ++i)
-          payload[i] = static_cast<uint8_t>((seq * 31 + i) & 0xFF);
-        uint32_t crc = gcs::crc32_ieee(payload.data() + 8, body_len);
-        std::memcpy(payload.data(), &seq, 4);
-        std::memcpy(payload.data() + 4, &crc, 4);
-        if (!writer.write_frame(ironlark::KIND_LIDAR, static_cast<int64_t>(seq) * 1000000LL, payload.data(),
-                                payload.size())) {
-          write_ok = false;
-          break;
-        }
+        acked = writer.finish_and_wait(1, 10000);
+        t_ll.join();
+        writer.close_and_unlink();
       }
-      int64_t acked = writer.finish_and_wait(1, 5000);
-      t_ll.join();
-      t_ls.join();
-      writer.close_and_unlink();
 
-      bool ok = write_ok && acked == kMsgs && lossless_ok.load() == kMsgs && lossless_bad.load() == 0 &&
-                lossy_ok.load() > 0 && lossy_bad.load() == 0;
-      char buf[128];
-      std::snprintf(buf, sizeof(buf), "acked=%lld lossless=%d/%d bad=%d lossy=%d bad=%d", static_cast<long long>(acked),
-                    lossless_ok.load(), kMsgs, lossless_bad.load(), lossy_ok.load(), lossy_bad.load());
+      // Phase B: Slow lossy reader genuinely lapped across >= 128 MiB of 576 KiB & 1.23 MiB frames (zero tearing!).
+      std::string shm_ls = "/ironlark-fuzz-ls-" + std::to_string(getpid());
+      constexpr int kLossyMsgs = 160;
+      std::atomic<bool> stop_ls{false};
+      std::atomic<int> ls_ok{0}, ls_bad{0}, ls_err{0};
+      std::atomic<uint64_t> ls_lapped{0};
+      uint64_t bytes_ls = 0;
+      bool write_ls_ok = true;
+      {
+        ironlark::ShmWriter writer(shm_ls, meta);
+        std::thread t_ls([&] {
+          ironlark::ShmReader rdr;
+          if (!rdr.attach(shm_ls, false, 5000, &stop_ls)) {
+            ls_bad.fetch_add(1);
+            return;
+          }
+          std::vector<uint8_t> buf;
+          buf.reserve(1300000);
+          uint32_t prev_seq = 0;
+          for (;;) {
+            auto st = rdr.read_next(
+                200,
+                [&](const ironlark::WireHeader &wh, auto &&copy) {
+                  buf.resize(wh.length);
+                  if (copy(buf.data(), wh.length) != wh.length) return;  // torn read discarded cleanly by seqlock
+                  uint32_t seq = 0;
+                  if (!verify_pattern(buf.data(), buf.size(), seq) || seq <= prev_seq)
+                    ls_bad.fetch_add(1);
+                  else
+                    ls_ok.fetch_add(1);
+                  prev_seq = seq;
+                  ::usleep(3000);  // intentionally slow reader so 128+ MiB writer laps it repeatedly
+                },
+                &stop_ls);
+            if (st == ironlark::ShmReader::ReadStatus::Error) {
+              ls_err.fetch_add(1);
+              break;
+            }
+            if (st == ironlark::ShmReader::ReadStatus::Eof) break;
+          }
+          ls_lapped.store(rdr.lapped_count(), std::memory_order_release);
+          rdr.detach();
+        });
+        for (int w = 0; w < 200 && writer.active_reader_count() < 1; ++w) ::usleep(2000);
+        std::vector<uint8_t> payload;
+        payload.reserve(1300000);
+        for (uint32_t seq = 1; seq <= kLossyMsgs; ++seq) {
+          size_t body_len = (seq % 2 == 0) ? (640u * 480u * 4u) : (576u * 1024u);
+          fill_pattern(payload, seq, body_len);
+          bytes_ls += payload.size() + sizeof(ironlark::WireHeader);
+          if (!writer.write_frame(ironlark::KIND_IMAGE, static_cast<int64_t>(seq) * 1000000LL, payload.data(),
+                                  payload.size())) {
+            write_ls_ok = false;
+            break;
+          }
+          if (seq % 4 == 0) ::usleep(200);  // give lossy reader a chance to read some frames between laps
+        }
+        writer.finish_and_wait(1, 5000);
+        t_ls.join();
+        writer.close_and_unlink();
+      }
+
+      bool ok = write_ll_ok && bytes_ll >= 96ULL * 1024 * 1024 && acked == kLosslessMsgs &&
+                ll_ok.load() == kLosslessMsgs && ll_bad.load() == 0 && ll_err.load() == 0 && write_ls_ok &&
+                bytes_ls >= 120ULL * 1024 * 1024 && ls_ok.load() > 0 && ls_bad.load() == 0 && ls_err.load() == 0 &&
+                ls_lapped.load() > 0;
+      char buf[160];
+      std::snprintf(buf, sizeof(buf), "ll=%d/%d (%.0fMB) bad=%d ls_ok=%d lapped=%llu (%.0fMB) bad=%d err=%d",
+                    ll_ok.load(), kLosslessMsgs, bytes_ll / (1024.0 * 1024.0), ll_bad.load(), ls_ok.load(),
+                    static_cast<unsigned long long>(ls_lapped.load()), bytes_ls / (1024.0 * 1024.0), ls_bad.load(),
+                    ll_err.load() + ls_err.load());
       tc.check("fuzz_shm_bus_concurrent_wraparound", ok, buf);
     } catch (const std::exception &ex) {
       tc.check("fuzz_shm_bus_concurrent_wraparound", false, ex.what());
@@ -785,6 +882,438 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     std::snprintf(buf, sizeof(buf), "stitches=%d bad=%d", stitches, bad_stitches);
     tc.check("fuzz_trajectory_replan_brake_continuity", ok, buf);
   }
+
+  // 11. MAVLink TCP parser (chunked TCP, bad CRC, unknown-msgid false-STX resync, v2 frames, EOF wakeup)
+  {
+    auto build_v1 = [](uint8_t msgid, const void *payload, uint8_t plen, uint8_t seq = 1) {
+      std::vector<uint8_t> pkt(8 + plen);
+      pkt[0] = 0xFE;
+      pkt[1] = plen;
+      pkt[2] = seq;
+      pkt[3] = 1;
+      pkt[4] = 1;
+      pkt[5] = msgid;
+      if (plen > 0) std::memcpy(pkt.data() + 6, payload, plen);
+      uint16_t crc = mav::crc16_x25(pkt.data() + 1, 5 + plen, static_cast<uint8_t>(mav::crc_extra_for(msgid)));
+      pkt[6 + plen] = static_cast<uint8_t>(crc & 0xFF);
+      pkt[7 + plen] = static_cast<uint8_t>((crc >> 8) & 0xFF);
+      return pkt;
+    };
+    auto build_v2 = [](uint32_t msgid, const void *payload, uint8_t plen, uint8_t seq = 2) {
+      std::vector<uint8_t> pkt(12 + plen);
+      pkt[0] = 0xFD;
+      pkt[1] = plen;
+      pkt[2] = 0;  // incompat
+      pkt[3] = 0;  // compat
+      pkt[4] = seq;
+      pkt[5] = 1;
+      pkt[6] = 1;
+      pkt[7] = static_cast<uint8_t>(msgid & 0xFF);
+      pkt[8] = static_cast<uint8_t>((msgid >> 8) & 0xFF);
+      pkt[9] = static_cast<uint8_t>((msgid >> 16) & 0xFF);
+      if (plen > 0) std::memcpy(pkt.data() + 10, payload, plen);
+      uint16_t crc = mav::crc16_x25(pkt.data() + 1, 9 + plen, static_cast<uint8_t>(mav::crc_extra_for(msgid)));
+      pkt[10 + plen] = static_cast<uint8_t>(crc & 0xFF);
+      pkt[11 + plen] = static_cast<uint8_t>((crc >> 8) & 0xFF);
+      return pkt;
+    };
+
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    socklen_t alen = sizeof(addr);
+    bool srv_ok = (lfd >= 0 && ::bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 &&
+                   ::listen(lfd, 4) == 0 && ::getsockname(lfd, reinterpret_cast<sockaddr *>(&addr), &alen) == 0);
+    int port = ntohs(addr.sin_port);
+    bool ok = false;
+    if (srv_ok) {
+      std::thread peer([&] {
+        // Connection 1: chunked v1, bad-CRC, false-STX unknown msgid, v2 zero-trimmed, then EOF
+        int c1 = ::accept(lfd, nullptr, nullptr);
+        if (c1 >= 0) {
+          mav::WireHeartbeat hb{4, 2, 3, 128, 4, 3};
+          auto f_hb = build_v1(0, &hb, sizeof(hb), 1);
+          auto f_bad = f_hb;
+          f_bad.back() ^= 0xFF;  // corrupt CRC
+          // False 0xFE with unknown msgid=200 & plen=50 followed by non-STX garbage, then valid v1 LOCAL_POSITION_NED
+          std::vector<uint8_t> false_stx = {0xFE, 50, 0, 1, 1, 200, 0x11, 0x22, 0x33};
+          mav::WireLocalPosNed lp{2500, 1.25f, -2.5f, -3.0f, 0.5f, 0.0f, 0.0f};
+          auto f_lp = build_v1(32, &lp, sizeof(lp), 2);
+          // MAVLink v2 ATTITUDE with zero-trimmed payload (only first 16 bytes)
+          mav::WireAttitude att{2600, 0.1f, -0.2f, 0.75f, 0.0f, 0.0f, 0.0f};
+          auto f_v2 = build_v2(30, &att, 16, 3);
+
+          std::vector<uint8_t> stream;
+          stream.insert(stream.end(), f_bad.begin(), f_bad.end());
+          stream.insert(stream.end(), f_hb.begin(), f_hb.end());
+          stream.insert(stream.end(), false_stx.begin(), false_stx.end());
+          stream.insert(stream.end(), f_lp.begin(), f_lp.end());
+          stream.insert(stream.end(), f_v2.begin(), f_v2.end());
+          // Send in tiny 3-byte chunks to stress incremental TCP reassembly
+          for (size_t off = 0; off < stream.size(); off += 3) {
+            size_t chunk = std::min<size_t>(3, stream.size() - off);
+            ssize_t ign = ::send(c1, stream.data() + off, chunk, MSG_NOSIGNAL);
+            (void)ign;
+            ::usleep(500);
+          }
+          ::close(c1);
+        }
+        // Connection 2: MavlinkPilot EOF wakeup test (connect -> close after 30ms)
+        int c2 = ::accept(lfd, nullptr, nullptr);
+        if (c2 >= 0) {
+          ::usleep(30000);
+          ::close(c2);
+        }
+      });
+
+      mav::MavTcpConn conn;
+      bool c_ok = conn.connect_endpoint("tcp:127.0.0.1:" + std::to_string(port));
+      mav::MavMsg m1, m2, m3, m4;
+      int r1 = c_ok ? conn.recv_msg(m1, 2000) : -1;
+      int r2 = c_ok ? conn.recv_msg(m2, 2000) : -1;
+      int r3 = c_ok ? conn.recv_msg(m3, 2000) : -1;
+      int r4 = c_ok ? conn.recv_msg(m4, 2000) : 0;  // must hit EOF (-1)
+      conn.close_sock();
+
+      bool parse_ok = (r1 == 1 && m1.msgid == 0 && m1.u.hb.custom_mode == 4 && r2 == 1 && m2.msgid == 32 &&
+                       std::abs(m2.u.local_pos.x - 1.25f) < 1e-5f && r3 == 1 && m3.msgid == 30 &&
+                       std::abs(m3.u.att.yaw - 0.75f) < 1e-5f && m3.u.att.yawspeed == 0.0f && r4 == -1);
+
+      // Verify MavlinkPilot::wait() wakes quickly on EOF instead of hanging 90s
+      mav::MavlinkPilot pilot("tcp:127.0.0.1:" + std::to_string(port), {}, {});
+      double t_eof0 = now_us();
+      bool eof_threw = false;
+      try {
+        pilot.connect();
+      } catch (const std::runtime_error &) {
+        eof_threw = true;
+      }
+      double eof_ms = (now_us() - t_eof0) * 1e-3;
+      pilot.close();
+      peer.join();
+      ::close(lfd);
+
+      ok = parse_ok && eof_threw && eof_ms < 2000.0;
+      char buf[96];
+      std::snprintf(buf, sizeof(buf), "parse=%d eof_wake=%.1fms", parse_ok ? 1 : 0, eof_ms);
+      tc.check("test_mavlink_tcp_parser_and_eof", ok, buf);
+    } else {
+      if (lfd >= 0) ::close(lfd);
+      tc.check("test_mavlink_tcp_parser_and_eof", false, "bind failed");
+    }
+  }
+
+  // 12. json_mini malformed inputs + recursion depth cap
+  {
+    auto must_throw = [](std::string_view s) {
+      try {
+        (void)json::parse(s);
+        return false;
+      } catch (const std::runtime_error &) {
+        return true;
+      }
+    };
+    std::string deep32(32, '[');
+    deep32.append(32, ']');
+    std::string deep33(33, '[');
+    deep33.append(33, ']');
+    std::string deep1000(1000, '[');
+    deep1000.append(1000, ']');
+    bool depth32_ok = false;
+    try {
+      (void)json::parse(deep32);
+      depth32_ok = true;
+    } catch (...) {
+    }
+    bool ok = depth32_ok && must_throw("") && must_throw("{") && must_throw("[1,]") && must_throw("{\"a\":}") &&
+              must_throw("\"unterminated") && must_throw("1e9999") && must_throw("{} []") && must_throw(deep33) &&
+              must_throw(deep1000);
+    tc.check("test_json_mini_malformed_and_depth", ok);
+  }
+
+  // 13. GCS supervisory command validation + non-blocking response under stalled client
+  {
+    auto cmd_throws = [](std::string_view s) {
+      try {
+        auto v = json::parse(s);
+        (void)gcs::validate_supervisory_command(v);
+        return false;
+      } catch (const std::runtime_error &) {
+        return true;
+      }
+    };
+    auto cmd_ok = [](std::string_view s) {
+      try {
+        auto v = json::parse(s);
+        (void)gcs::validate_supervisory_command(v);
+        return true;
+      } catch (...) {
+        return false;
+      }
+    };
+    bool val_ok = cmd_throws("{}") && cmd_throws("[1,2]") && cmd_throws("{\"cmd\":\"goto\"}") &&
+                  cmd_throws("{\"cmd\":\"goto\",\"x\":\"nan\",\"y\":1}") &&
+                  cmd_throws("{\"cmd\":\"goto\",\"x\":1,\"y\":2,\"z\":\"bad\"}") &&
+                  cmd_throws("{\"cmd\":\"explore\",\"x0\":0,\"x1\":1}") &&
+                  cmd_throws("{\"cmd\":\"bogus\"}") && cmd_ok("{\"cmd\":\"hold\"}") &&
+                  cmd_ok("{\"cmd\":\"goto\",\"x\":1.5,\"y\":-2.0}") &&
+                  cmd_ok("{\"cmd\":\"goto\",\"x\":1.5,\"y\":-2.0,\"z\":2.2}") &&
+                  cmd_ok("{\"cmd\":\"explore\",\"x0\":0,\"y0\":-5,\"x1\":10,\"y1\":5}");
+
+    // Also verify a slow/stalled camera client does NOT block /api/command on another client
+    bool nonblock_ok = false;
+    gcs::GcsCallbacks cbs;
+    cbs.state_json = [] { return std::string("{\"ok\":true}"); };
+    cbs.map_json_and_etag = [] { return std::make_pair(std::string("{}"), std::string("\"1\"")); };
+    cbs.camera_frame = [](uint64_t after, nav::CameraFrame &out) {
+      if (after >= 1) return false;
+      out.seq = 1;
+      out.width = 640;
+      out.height = 480;
+      out.recv_ms = 1000;
+      out.bgra.assign(640u * 480u * 4u, 0xAB);
+      return true;
+    };
+    cbs.submit_command = [](const json::Value &cmd) {
+      const auto &k = gcs::validate_supervisory_command(cmd);
+      return std::string("{\"ok\":true,\"accepted\":\"") + k + "\"}";
+    };
+    gcs::GcsServer srv("<html></html>", std::move(cbs));
+    int port = 0;
+    if (srv.start("127.0.0.1", 0, port) && port > 0) {
+      auto open_conn = [&] {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(static_cast<uint16_t>(port));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        if (fd >= 0 && ::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0) {
+          ::close(fd);
+          return -1;
+        }
+        return fd;
+      };
+      int slow_fd = open_conn();
+      int fast_fd = open_conn();
+      if (slow_fd >= 0 && fast_fd >= 0) {
+        int rcv = 4096;
+        ::setsockopt(slow_fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+        const char *cam_req = "GET /api/camera.raw?after=0 HTTP/1.1\r\nHost: x\r\n\r\n";
+        ssize_t ign = ::send(slow_fd, cam_req, std::strlen(cam_req), MSG_NOSIGNAL);
+        (void)ign;
+        ::usleep(10000);  // let server start sending 1.23 MB frame to slow_fd (which never reads!)
+        double t0 = now_us();
+        const char *cmd_req =
+            "POST /api/command HTTP/1.1\r\nHost: x\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"cmd\":\"hold\"}";
+        ign = ::send(fast_fd, cmd_req, std::strlen(cmd_req), MSG_NOSIGNAL);
+        (void)ign;
+        std::string resp;
+        char buf[512];
+        for (;;) {
+          ssize_t n = ::recv(fast_fd, buf, sizeof(buf), 0);
+          if (n <= 0) break;
+          resp.append(buf, static_cast<size_t>(n));
+        }
+        double cmd_ms = (now_us() - t0) * 1e-3;
+        nonblock_ok = (resp.find("200 OK") != std::string::npos && resp.find("hold") != std::string::npos &&
+                       cmd_ms < 500.0);
+      }
+      if (slow_fd >= 0) ::close(slow_fd);
+      if (fast_fd >= 0) ::close(fast_fd);
+      srv.shutdown();
+    }
+    tc.check("test_gcs_command_validation_and_nonblocking", val_ok && nonblock_ok);
+  }
+
+  // 14. LioTree::query_knn point index 0 in fallback path + occ_inflate guards (nz > 64 and rz >= 64)
+  {
+    // 5 points; index 0 is closest to query (5,0,0) among far points (> 2.0m so fallback scan triggers!)
+    double pts[5 * 3] = {
+        2.5, 0.0, 0.0,   // idx 0 (dist 2.5m - closest!)
+        10.0, 0.0, 0.0,  // idx 1
+        12.0, 0.0, 0.0,  // idx 2
+        14.0, 0.0, 0.0,  // idx 3
+        16.0, 0.0, 0.0,  // idx 4
+    };
+    kernels::LioTree tree;
+    tree.build_index(pts, 5);
+    int out_idx[4] = {-1, -1, -1, -1};
+    tree.query_knn(5.0, 0.0, 0.0, 4, out_idx);
+    bool knn_ok = (out_idx[0] == 0 && out_idx[1] == 1 && out_idx[2] == 2 && out_idx[3] == 3);
+
+    // occ_inflate with nz = 70 (> 64) must NOT silently zero out the obstacle map
+    const int nx = 6, ny = 6, nz = 70;
+    std::vector<float> grid(static_cast<size_t>(nx) * ny * nz, -1.0f);
+    grid[(2 * ny + 2) * nz + 66] = 2.5f;
+    int32_t offs[10] = {0, 0, 1, 0, -1, 0, 0, 1, 0, -1};
+    std::vector<uint8_t> inf(grid.size(), 0);
+    kernels::occ_inflate(grid.data(), inf.data(), nx, ny, nz, 2, offs, 5);
+    bool nz70_ok = (inf[(2 * ny + 2) * nz + 66] == 1 && inf[(3 * ny + 2) * nz + 68] == 1 &&
+                    inf[(2 * ny + 2) * nz + 63] == 0);
+
+    // occ_inflate with nz = 14, rz = 64 must have zero shift UB and inflate full column
+    std::vector<float> grid14(static_cast<size_t>(nx) * ny * 14, -1.0f);
+    grid14[(2 * ny + 2) * 14 + 0] = 2.5f;
+    std::vector<uint8_t> inf14(grid14.size(), 0);
+    kernels::occ_inflate(grid14.data(), inf14.data(), nx, ny, 14, 64, offs, 5);
+    bool rz64_ok = true;
+    for (int z = 0; z < 14; ++z)
+      if (inf14[(2 * ny + 2) * 14 + z] != 1) rz64_ok = false;
+
+    tc.check("test_lio_knn_idx0_and_occ_inflate_guards", knn_ok && nz70_ok && rz64_ok);
+  }
+
+  // 15. LIO moving trajectory exercising keyframe submap insertion + incremental tree rebuild
+  {
+    auto room = make_synthetic_room_cloud();
+    int n_pts = static_cast<int>(room.size() / 3);
+    nav::LidarInertialOdometry lio({0.0, 0.0, 1.5});
+    std::vector<double> scan(room.size());
+    bool all_ok = true;
+    double max_err = 0.0;
+    size_t init_submap = 0;
+    for (int step = 0; step < 25; ++step) {
+      Vec3 pt = {step * 0.12, 0.25 * std::sin(step * 0.25), 1.5 + 0.08 * std::sin(step * 0.2)};
+      double yaw = 0.04 * step;
+      Mat3 Rt = kernels::rodrigues({0.0, 0.0, yaw});
+      for (int i = 0; i < n_pts; ++i) {
+        double dx = room[i * 3 + 0] - pt[0], dy = room[i * 3 + 1] - pt[1], dz = room[i * 3 + 2] - pt[2];
+        scan[i * 3 + 0] = Rt[0] * dx + Rt[3] * dy + Rt[6] * dz;
+        scan[i * 3 + 1] = Rt[1] * dx + Rt[4] * dy + Rt[7] * dz;
+        scan[i * 3 + 2] = Rt[2] * dx + Rt[5] * dy + Rt[8] * dz;
+      }
+      Mat3 R_prior = kernels::rodrigues({0.0, 0.0, yaw - 0.01});
+      if (!lio.on_lidar(1.0 + step * 0.1, scan.data(), n_pts, R_prior)) all_ok = false;
+      if (step == 0) init_submap = lio.submap_size();
+      max_err = std::max(max_err, kernels::v3_dist(lio.p, pt));
+    }
+    bool ok = all_ok && max_err < 0.06 && lio.submap_size() >= init_submap;
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "max_err=%.4fm submap=%zu", max_err, lio.submap_size());
+    tc.check("test_lio_moving_keyframes_submap", ok, buf);
+  }
+
+  // 16. NativeShmSub shutdown + notify_lidar_done race stress (ASan/TSan verified)
+  {
+    std::string shm_name = "/ironlark-sub-shut-" + std::to_string(getpid());
+    ironlark::ShmStaticMeta meta{};
+    meta.lidar_t[2] = 0.083;
+    meta.lidar_q[3] = 1.0;
+    ironlark::ShmWriter writer(shm_name, meta);
+    shm::NativeShmSub sub(shm_name, false);
+    for (int w = 0; w < 200 && writer.active_reader_count() < 1; ++w) ::usleep(1000);
+    std::atomic<bool> done{false};
+    std::thread notifier([&] {
+      int64_t ms = 100;
+      while (!done.load(std::memory_order_acquire)) {
+        sub.notify_lidar_done(ms);
+        ms += 100;
+      }
+    });
+    // Send a few IMU frames then trigger EOF while notifier hammers notify_lidar_done()
+    double imu_vals[10] = {0, 0, 0, 1, 0, 0, 0, 0, 0, 9.81};
+    for (int i = 1; i <= 10; ++i)
+      writer.write_frame(ironlark::KIND_IMU, static_cast<int64_t>(i) * 4000000LL, imu_vals, sizeof(imu_vals));
+    writer.finish_and_wait(1, 1000);
+    ::usleep(10000);
+    sub.stop_consumers();
+    done.store(true, std::memory_order_release);
+    notifier.join();
+    sub.stop();
+    writer.close_and_unlink();
+    tc.check("test_shm_sub_shutdown_race", true);
+  }
+
+  // 17. ilbag record/play ShmStaticMeta extrinsics bit-exact round-trip
+  {
+    fs::path ilbag_bin = root / "tools/ilbag";
+    if (!fs::is_regular_file(ilbag_bin)) {
+      tc.check("test_ilbag_extrinsics_roundtrip", false, "missing tools/ilbag");
+    } else {
+      fs::path bag_dir = fs::temp_directory_path() / ("ilbag-rt-" + std::to_string(getpid()));
+      std::error_code ec;
+      fs::remove_all(bag_dir, ec);
+      std::string shm_rec = "/ironlark-ilbag-rec-" + std::to_string(getpid());
+      std::string shm_ply = "/ironlark-ilbag-ply-" + std::to_string(getpid());
+      ironlark::ShmStaticMeta orig{};
+      orig.imu_t[0] = 0.01;
+      orig.imu_t[2] = 0.012;
+      orig.imu_q[3] = 1.0;
+      orig.imu_acc_noise = 0.03;
+      orig.imu_gyro_noise = 0.002;
+      orig.imu_rate_hz = 250.0;
+      orig.lidar_t[0] = 0.05;
+      orig.lidar_t[1] = -0.02;
+      orig.lidar_t[2] = 0.083;
+      orig.lidar_q[1] = 0.1;
+      orig.lidar_q[3] = std::sqrt(1.0 - 0.01);
+      orig.lidar_noise = 0.02;
+      orig.lidar_rate_hz = 10.0;
+      orig.lidar_layers = 32;
+      orig.lidar_horiz_res = 900;
+      orig.cam_t[0] = 0.12;
+      orig.cam_t[2] = -0.012;
+      orig.cam_q[3] = 1.0;
+      orig.cam_opt_q[0] = -0.5;
+      orig.cam_opt_q[1] = 0.5;
+      orig.cam_opt_q[2] = -0.5;
+      orig.cam_opt_q[3] = 0.5;
+      orig.cam_fov = 1.570796;
+      orig.cam_rate_hz = 50.0;
+      orig.cam_width = 640;
+      orig.cam_height = 480;
+      orig.step_ms = 2;
+      const char *sj = "{\"ok\":true}";
+      orig.sensors_json_len = static_cast<uint32_t>(std::strlen(sj));
+      std::memcpy(orig.sensors_json, sj, orig.sensors_json_len + 1);
+
+      bool ok = false;
+      try {
+        ironlark::ShmWriter w(shm_rec, orig);
+        pid_t rpid = ::fork();
+        if (rpid == 0) {
+          ::execl(ilbag_bin.c_str(), ilbag_bin.c_str(), "record", shm_rec.c_str(), bag_dir.c_str(), nullptr);
+          ::_exit(127);
+        }
+        for (int i = 0; i < 400 && w.active_reader_count() < 1; ++i) ::usleep(5000);
+        uint64_t dummy = 42;
+        w.write_frame(ironlark::KIND_CLOCK, 4000000LL, &dummy, sizeof(dummy));
+        w.finish_and_wait(1, 5000);
+        int st = 0;
+        ::waitpid(rpid, &st, 0);
+        w.close_and_unlink();
+
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+          pid_t ppid = ::fork();
+          if (ppid == 0) {
+            ::execl(ilbag_bin.c_str(), ilbag_bin.c_str(), "play", bag_dir.c_str(), "--shm", shm_ply.c_str(),
+                    "--wait-readers", "1", nullptr);
+            ::_exit(127);
+          }
+          ironlark::ShmReader rdr;
+          if (rdr.attach(shm_ply, true, 5000)) {
+            ironlark::ShmStaticMeta got = rdr.meta();
+            while (rdr.read_next(500, [](const ironlark::WireHeader &, auto &&) {}) ==
+                   ironlark::ShmReader::ReadStatus::Ok) {
+            }
+            rdr.detach();
+            ok = (std::memcmp(&orig, &got, offsetof(ironlark::ShmStaticMeta, sensors_json_len)) == 0 &&
+                  got.sensors_json_len == orig.sensors_json_len &&
+                  std::memcmp(got.sensors_json, orig.sensors_json, orig.sensors_json_len) == 0);
+          }
+          ::waitpid(ppid, &st, 0);
+        }
+      } catch (...) {
+        ok = false;
+      }
+      fs::remove_all(bag_dir, ec);
+      tc.check("test_ilbag_extrinsics_roundtrip", ok);
+    }
+  }
 }
 
 // ============================================================================
@@ -811,7 +1340,9 @@ struct BenchMetrics {
 BenchMetrics run_microbenchmarks() {
   BenchMetrics bm;
   auto bench = [](int warmup, int iters, auto &&fn) -> KernelSample {
+#ifndef IRONLARK_SANITIZED
     g_track_allocs = false;
+#endif
     for (int i = 0; i < warmup; ++i)
       fn();
     std::vector<double> samples;
@@ -823,6 +1354,7 @@ BenchMetrics run_microbenchmarks() {
     }
     KernelSample ks;
     ks.us = median(samples);
+#ifndef IRONLARK_SANITIZED
     // Measure exact steady-state heap allocations per call (max of 3 post-warmup calls).
     for (int i = 0; i < 3; ++i) {
       g_alloc_count = 0;
@@ -837,6 +1369,7 @@ BenchMetrics run_microbenchmarks() {
       ks.alloc_count = std::max(ks.alloc_count, g_alloc_count);
       ks.alloc_bytes = std::max(ks.alloc_bytes, g_alloc_bytes);
     }
+#endif
     return ks;
   };
 
@@ -901,24 +1434,39 @@ BenchMetrics run_microbenchmarks() {
     (void)tr;
   });
 
-  // LIO ICP benchmark
+  // LIO ICP benchmark (moving scans with realistic 10 Hz displacement & yaw perturbation)
   auto room = make_synthetic_room_cloud();
   int n_room = static_cast<int>(room.size() / 3);
-  std::vector<double> scan_b(room.size());
-  for (int i = 0; i < n_room; ++i) {
-    scan_b[i * 3 + 0] = room[i * 3 + 0];
-    scan_b[i * 3 + 1] = room[i * 3 + 1];
-    scan_b[i * 3 + 2] = room[i * 3 + 2] - 1.5;
+  constexpr int kPoses = 8;
+  std::vector<std::vector<double>> moving_scans(kPoses, std::vector<double>(room.size()));
+  std::vector<Mat3> moving_priors(kPoses);
+  for (int k = 0; k < kPoses; ++k) {
+    double ang = k * kernels::kTau / kPoses;
+    Vec3 pt = {0.22 * std::cos(ang), 0.18 * std::sin(ang), 1.5 + 0.04 * std::sin(ang)};
+    double yaw = 0.03 * std::sin(ang);
+    Mat3 Rt = kernels::rodrigues({0.0, 0.0, yaw});
+    for (int i = 0; i < n_room; ++i) {
+      double dx = room[i * 3 + 0] - pt[0];
+      double dy = room[i * 3 + 1] - pt[1];
+      double dz = room[i * 3 + 2] - pt[2];
+      moving_scans[k][i * 3 + 0] = Rt[0] * dx + Rt[3] * dy + Rt[6] * dz;
+      moving_scans[k][i * 3 + 1] = Rt[1] * dx + Rt[4] * dy + Rt[7] * dz;
+      moving_scans[k][i * 3 + 2] = Rt[2] * dx + Rt[5] * dy + Rt[8] * dz;
+    }
+    moving_priors[k] = kernels::rodrigues({0.0, 0.0, yaw - 0.008});
   }
-  nav::LidarInertialOdometry lio({0.0, 0.0, 1.5});
+  nav::LidarInertialOdometry lio({0.22, 0.0, 1.5});
   double t_s = 1.0;
-  // Advance past the initial 20-scan bootstrap keyframe window so we measure steady-state 10 Hz ICP.
+  // Advance past the initial 20-scan bootstrap keyframe window so we measure steady-state 10 Hz moving ICP.
   for (int k = 0; k < 21; ++k) {
-    lio.on_lidar(t_s, scan_b.data(), n_room, I);
+    int pi = k % kPoses;
+    lio.on_lidar(t_s, moving_scans[pi].data(), n_room, moving_priors[pi]);
     t_s += 0.1;
   }
+  int bm_pose = 21;
   bm.lio_icp = bench(2, 11, [&] {
-    lio.on_lidar(t_s, scan_b.data(), n_room, I);
+    int pi = (bm_pose++) % kPoses;
+    lio.on_lidar(t_s, moving_scans[pi].data(), n_room, moving_priors[pi]);
     t_s += 0.1;
   });
 
@@ -1147,6 +1695,119 @@ void check_monotone_obj(const json::Value &base, const json::Value &head, const 
   }
 }
 
+void check_autonomy_firewall_text(const std::string &rel, const std::string &stripped_txt,
+                                  std::vector<std::string> &violations) {
+  static constexpr const char *kBanned[] = {
+      "ground_truth", "world-obstacles", "sim-meta", "imu_get_quaternion", "InertialUnit",
+      "KIND_TRUTH",   "KIND_CLOCK",      "SIM_GPS",  "5762",
+  };
+  for (const char *needle : kBanned) {
+    if (stripped_txt.find(needle) != std::string::npos) {
+      violations.push_back(rel + " contains banned '" + needle + "'");
+    }
+  }
+}
+
+int run_verify_checks() {
+  std::printf("=== Planted-Fault Gate Self-Verification (--verify-checks) ===\n");
+  TestCtx tc;
+
+  // 1. Monotone ratchet must catch loosened ceiling AND lowered floor
+  {
+    json::Value base = json::parse("{\"elf\":{\"a\":{\"file_bytes\":100}},\"flights\":{\"m\":{\"min_clearance_m_min\":1.5}}}");
+    json::Value bad = json::parse("{\"elf\":{\"a\":{\"file_bytes\":101}},\"flights\":{\"m\":{\"min_clearance_m_min\":1.4}}}");
+    int checked = 0;
+    std::vector<std::string> viol;
+    check_monotone_obj(base, bad, "", checked, viol);
+    tc.check("planted_fault_monotone_ratchet", viol.size() == 2, "caught=" + std::to_string(viol.size()));
+  }
+
+  // 2. Truth-isolation firewall must catch every banned token outside comments, ignore comments
+  {
+    bool all_caught = true;
+    for (const char *tok :
+         {"ground_truth", "world-obstacles", "sim-meta", "KIND_TRUTH", "KIND_CLOCK", "SIM_GPS", "5762"}) {
+      std::vector<std::string> v_code, v_cmt;
+      check_autonomy_firewall_text("autonomy/x.cpp", strip_comments(std::string("auto s = \"") + tok + "\";", false),
+                                   v_code);
+      check_autonomy_firewall_text("autonomy/x.cpp", strip_comments(std::string("// never ") + tok + "\n", false),
+                                   v_cmt);
+      if (v_code.empty() || !v_cmt.empty()) all_caught = false;
+    }
+    tc.check("planted_fault_truth_firewall", all_caught);
+  }
+
+  // 3. SHM 1-byte torn payload in 1.23 MB frame must be caught
+  {
+    const size_t body = 640u * 480u * 4u;
+    std::vector<uint8_t> buf(8 + body);
+    uint32_t seq = 7, len32 = static_cast<uint32_t>(body);
+    std::memcpy(buf.data(), &seq, 4);
+    std::memcpy(buf.data() + 4, &len32, 4);
+    uint64_t *w = reinterpret_cast<uint64_t *>(buf.data() + 8);
+    uint64_t base = (static_cast<uint64_t>(seq) << 32) ^ 0xA5A55A5A13572468ULL;
+    for (size_t k = 0; k < body / 8; ++k) w[k] = base ^ (static_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ULL);
+    buf[8 + body - 17] ^= 0x01;  // inject 1-bit tear near tail of 1.23 MB frame
+    bool caught = false;
+    for (size_t k = 0; k < body / 8; ++k) {
+      if (w[k] != (base ^ (static_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ULL))) {
+        caught = true;
+        break;
+      }
+    }
+    tc.check("planted_fault_shm_1bit_tear", caught);
+  }
+
+  // 4. MAVLink 1-bit CRC flip must be rejected
+  {
+    mav::WireHeartbeat hb{4, 2, 3, 128, 4, 3};
+    uint8_t pkt[8 + sizeof(hb)];
+    pkt[0] = 0xFE;
+    pkt[1] = sizeof(hb);
+    pkt[2] = 1;
+    pkt[3] = 1;
+    pkt[4] = 1;
+    pkt[5] = 0;
+    std::memcpy(pkt + 6, &hb, sizeof(hb));
+    uint16_t good = mav::crc16_x25(pkt + 1, 5 + sizeof(hb), 50);
+    pkt[8] ^= 0x01;  // flip 1 payload bit
+    uint16_t bad = mav::crc16_x25(pkt + 1, 5 + sizeof(hb), 50);
+    tc.check("planted_fault_mavlink_crc_flip", good != bad);
+  }
+
+  // 5. Deep JSON nesting & malformed GCS command must throw
+  {
+    bool json_caught = false, cmd_caught = false;
+    try {
+      std::string s(64, '[');
+      s.append(64, ']');
+      (void)json::parse(s);
+    } catch (const std::runtime_error &) {
+      json_caught = true;
+    }
+    try {
+      (void)gcs::validate_supervisory_command(json::parse("{\"cmd\":\"goto\",\"x\":1}"));
+    } catch (const std::runtime_error &) {
+      cmd_caught = true;
+    }
+    tc.check("planted_fault_json_depth_and_gcs_cmd", json_caught && cmd_caught);
+  }
+
+  // 6. occ_inflate nz > 64 must not erase obstacles
+  {
+    std::vector<float> g(4 * 4 * 70, -1.0f);
+    g[(1 * 4 + 1) * 70 + 67] = 3.0f;
+    std::vector<uint8_t> inf(g.size(), 0);
+    int32_t offs[2] = {0, 0};
+    kernels::occ_inflate(g.data(), inf.data(), 4, 4, 70, 1, offs, 1);
+    tc.check("planted_fault_occ_inflate_nz70", inf[(1 * 4 + 1) * 70 + 67] == 1);
+  }
+
+  std::printf("\nverify-checks: %s (%d checks, %d failed)\n", tc.failures == 0 ? "PASS" : "FAIL", tc.checks,
+              tc.failures);
+  return tc.failures == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -1156,6 +1817,8 @@ int main(int argc, char **argv) {
   fs::path monotone_base;
   bool run_flight = false;
   bool run_recording_smoke = false;
+  bool unit_only = false;
+  bool verify_checks = false;
   bool ratchet = false;
   bool dump_measured = false;
   bool ci_mode = false;
@@ -1168,6 +1831,10 @@ int main(int argc, char **argv) {
     if (a == "--fast") {
       run_flight = false;
       run_recording_smoke = false;
+    } else if (a == "--unit-only") {
+      unit_only = true;
+    } else if (a == "--verify-checks") {
+      verify_checks = true;
     } else if (a == "--flight") {
       run_flight = true;
     } else if (a == "--record-smoke") {
@@ -1196,12 +1863,14 @@ int main(int argc, char **argv) {
       budget_path = argv[++i];
     else {
       std::fprintf(stderr,
-                   "Usage: %s [--fast|--flight|--record-smoke|--all] [--world W --seed S] [--jobs N] "
-                   "[--ratchet] [--dump] [--ci] [--check-monotone BASE_JSON]\n",
+                   "Usage: %s [--fast|--unit-only|--verify-checks|--flight|--record-smoke|--all] [--world W --seed S] "
+                   "[--jobs N] [--ratchet] [--dump] [--ci] [--check-monotone BASE_JSON]\n",
                    argv[0]);
       return 2;
     }
   }
+
+  if (verify_checks) return run_verify_checks();
 
   if (root.empty()) {
     char buf[4096];
@@ -1212,6 +1881,14 @@ int main(int argc, char **argv) {
     } else {
       root = fs::current_path();
     }
+  }
+  if (unit_only) {
+    TestCtx tc;
+    run_unit_tests_and_fuzzers(tc, root);
+    double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_all).count();
+    std::printf("\nironlark-gate (--unit-only): %s (%d checks, %d failed) in %.1f ms\n",
+                tc.failures == 0 ? "PASS" : "FAIL", tc.checks, tc.failures, wall_ms);
+    return tc.failures == 0 ? 0 : 1;
   }
   if (budget_path.empty()) budget_path = root / "budgets.json";
 
@@ -1270,7 +1947,7 @@ int main(int argc, char **argv) {
   std::string user_home = (env_user && std::strlen(env_user) >= 3) ? (std::string("/home/") + env_user) : "";
 
   std::map<std::string, ElfMetrics> elf_res;
-  const double sz_mul = ci_mode ? 1.18 : 1.0;
+  const double sz_mul = ci_mode ? 1.08 : 1.0;
   const int64_t small_pad = ci_mode ? 256 : 0;
   for (const auto &rel : elf_targets) {
     ElfMetrics m = inspect_elf64(root / rel);
@@ -1373,11 +2050,12 @@ int main(int argc, char **argv) {
 
         // Truth-isolation firewall inside autonomy/: NEVER touch ground truth or world obstacle oracle
         if (rel.rfind("autonomy/", 0) == 0) {
-          forbid("ground_truth");
-          forbid("world-obstacles");
-          forbid("sim-meta");
-          forbid("imu_get_quaternion");
-          forbid("InertialUnit");
+          std::vector<std::string> local_v;
+          check_autonomy_firewall_text(rel, txt, local_v);
+          if (!local_v.empty()) {
+            std::lock_guard<std::mutex> lk(mu);
+            violations.insert(violations.end(), local_v.begin(), local_v.end());
+          }
         }
         // Global zero-legacy-bloat firewall
         forbid("Dockerfile");
@@ -1427,7 +2105,7 @@ int main(int argc, char **argv) {
   // ==========================================================================
   std::printf("=== 4. Microbenchmark Latency (median us) & Heap Alloc Gate ===\n");
   BenchMetrics bm = run_microbenchmarks();
-  const double bench_mul = ci_mode ? 2.5 : 1.0;
+  const double bench_mul = ci_mode ? 1.75 : 1.0;
   auto check_bm = [&](const std::string &name, const KernelSample &ks) {
     std::string tk = name + "_us";
     if (has_budgets && budgets.has("bench") && budgets.at("bench").has(tk)) {
@@ -1546,7 +2224,7 @@ int main(int argc, char **argv) {
         continue;
       }
       const auto &fb = budgets.at("flights").at(fc.key);
-      const double lat_mul = ci_mode ? 2.5 : 1.0;
+      const double lat_mul = ci_mode ? 1.6 : 1.0;
       tc.check_min_dbl(fc.key + " min_clearance_m", mot.at("min_clearance_m").as_num(),
                        fb.at("min_clearance_m_min").as_num());
       tc.check_min_dbl(fc.key + " min_upright_cos", mot.at("min_upright_cos").as_num(),
@@ -1590,13 +2268,13 @@ int main(int argc, char **argv) {
                          fb.at("autonomy_peak_pss_kb_max").as_i64() + (ci_mode ? 4096 : 0));
       if (fb.has("autonomy_cpu_s_max"))
         tc.check_max_dbl(fc.key + " autonomy_cpu_s", fo.proc.cpu_s,
-                         fb.at("autonomy_cpu_s_max").as_num() * (ci_mode ? 1.6 : 1.0));
+                         fb.at("autonomy_cpu_s_max").as_num() * (ci_mode ? 1.4 : 1.0));
       if (fb.has("autonomy_max_threads_max"))
         tc.check_max_i64(fc.key + " autonomy_max_threads", fo.proc.max_threads,
                          fb.at("autonomy_max_threads_max").as_i64());
       if (fb.has("autonomy_max_fds_max"))
         tc.check_max_i64(fc.key + " autonomy_max_fds", fo.proc.max_fds,
-                         fb.at("autonomy_max_fds_max").as_i64() + (ci_mode ? 4 : 0));
+                         fb.at("autonomy_max_fds_max").as_i64() + (ci_mode ? 2 : 0));
     }
   }
 

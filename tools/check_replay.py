@@ -18,43 +18,34 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-TOPICS = [
-    "/clock",
-    "/imu/data",
-    "/lidar/points",
-    "/camera/image_raw",
-    "/camera/camera_info",
-    "/tf_static",
-    "/ground_truth/pose",
-    "/ground_truth/velocity",
-]
+STREAMS = ["clock", "imu", "lidar", "camera", "truth", "meta"]
 
 
 def _parse_digests(raw):
     out = {}
     mv = memoryview(raw)
     off = 0
-    for topic in TOPICS:
+    for stream in STREAMS:
         (count,) = struct.unpack_from("<I", mv, off)
         off += 4
         nbytes = count * 32
         chunk = raw[off : off + nbytes]
         off += nbytes
-        out[topic] = [chunk[i : i + 32] for i in range(0, nbytes, 32)]
+        out[stream] = [chunk[i : i + 32] for i in range(0, nbytes, 32)]
     return out
 
 
 def compare(original, replayed):
-    """Per topic, whether the replay holds the original's messages in order; a topic either bag
+    """Per stream, whether the replay holds the original's messages in order; a stream either bag
     lacks fails."""
-    report = {"topics": {}}
-    for topic in TOPICS:
-        a, b = original.get(topic, []), replayed.get(topic, [])
+    report = {"streams": {}}
+    for stream in STREAMS:
+        a, b = original.get(stream, []), replayed.get(stream, [])
         entry = {"recorded": len(a), "replayed": len(b), "equal": bool(a) and a == b}
         if a != b:
             entry["first_difference"] = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-        report["topics"][topic] = entry
-    report["passed"] = all(entry["equal"] for entry in report["topics"].values())
+        report["streams"][stream] = entry
+    report["passed"] = all(entry["equal"] for entry in report["streams"].values())
     return report
 
 

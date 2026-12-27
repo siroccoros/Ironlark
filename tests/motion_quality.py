@@ -397,6 +397,20 @@ def measure(run):
     return out
 
 
+GATE_SAFETY = {
+    "airborne_contacts": ("max",),
+    "min_clearance_m": ("min",),
+    "min_upright_cos": ("min",),
+    "stop_reversals_max": ("max",),
+    "stop_overshoot_max_m": ("max",),
+    "stall_recoveries": ("max",),
+    "unsynced_scans": ("max",),
+    "lio_rmse_m": ("max",),
+    "src2_ekf_pos_err_p95": ("max",),
+    "mission_passed": ("min",),
+}
+
+
 def merge(runs):
     """One label's repeats: the worst value of each safety metric, the mean of everything else."""
     out = {}

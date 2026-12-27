@@ -69,7 +69,7 @@ inline void futex_wake_all(std::atomic<uint32_t> *addr) {
 }
 
 struct alignas(64) ShmReaderSlot {
-  std::atomic<uint32_t> state;        // 0 = free, 1 = active, 2 = finished
+  std::atomic<uint32_t> state;        // 0 = free, 1 = active, 2 = finished, 3 = initializing
   std::atomic<uint32_t> lossless;     // 1 = writer blocks rather than overwriting unread data
   std::atomic<uint64_t> read_pos;     // byte offset in infinite ring stream
   std::atomic<uint64_t> acked_count;  // total messages consumed
@@ -113,13 +113,14 @@ struct alignas(4096) ShmHeader {
   int32_t writer_pid;
   uint32_t pad0_[11];
 
-  // Cache line 1: writer cursor + reader wakeup futex
+  // Cache line 1: writer cursors + reader wakeup futex
   alignas(64) std::atomic<uint64_t> write_pos;
+  std::atomic<uint64_t> write_reserve_pos;  // advanced BEFORE writing ring bytes (seqlock guard for lossy readers)
   std::atomic<uint64_t> msg_count;
   std::atomic<uint32_t> ended;  // 0 = running, 1 = clean EOF, 2 = failed
   std::atomic<uint32_t> futex_seq;
   std::atomic<uint32_t> waiters;
-  uint32_t pad1_[9];
+  uint32_t pad1_[7];
 
   // Cache line 2: backpressure wakeup futex (readers -> writer) + LiDAR scan-done futex (autonomy -> observer)
   alignas(64) std::atomic<uint32_t> space_seq;
@@ -139,24 +140,70 @@ static_assert(sizeof(ShmHeader) <= kShmHeaderBytes, "ShmHeader must fit in 4096 
 
 constexpr uint64_t kShmMagic = 0x31304d48534c49ULL;  // "ILSHM01\0" LE
 
+#if defined(__SANITIZE_THREAD__)
+#define IRONLARK_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define IRONLARK_TSAN 1
+#endif
+#endif
+
 // Helper: copy src[0..n) into ring at logical byte offset pos
 inline void ring_write_bytes(uint8_t *ring, uint64_t pos, const void *src, size_t n) {
   const size_t off = static_cast<size_t>(pos & kShmRingMask);
   const size_t first = std::min(n, kShmRingBytes - off);
-  std::memcpy(ring + off, src, first);
+  const auto *s = static_cast<const uint8_t *>(src);
+#ifdef IRONLARK_TSAN
+  auto copy_atomic_w = [](uint8_t *dst, const uint8_t *in, size_t len) {
+    size_t i = 0;
+    while (i < len && (reinterpret_cast<uintptr_t>(dst + i) & 7u) != 0) {
+      std::atomic_ref<uint8_t>(dst[i]).store(in[i], std::memory_order_relaxed);
+      ++i;
+    }
+    for (; i + 8 <= len; i += 8) {
+      uint64_t v = 0;
+      std::memcpy(&v, in + i, 8);
+      std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(dst + i)).store(v, std::memory_order_relaxed);
+    }
+    for (; i < len; ++i) std::atomic_ref<uint8_t>(dst[i]).store(in[i], std::memory_order_relaxed);
+  };
+  copy_atomic_w(ring + off, s, first);
+  if (first < n) copy_atomic_w(ring, s + first, n - first);
+#else
+  std::memcpy(ring + off, s, first);
   if (first < n) {
-    std::memcpy(ring, static_cast<const uint8_t *>(src) + first, n - first);
+    std::memcpy(ring, s + first, n - first);
   }
+#endif
 }
 
 // Helper: copy n bytes from ring at logical byte offset pos into dst
 inline void ring_read_bytes(const uint8_t *ring, uint64_t pos, void *dst, size_t n) {
   const size_t off = static_cast<size_t>(pos & kShmRingMask);
   const size_t first = std::min(n, kShmRingBytes - off);
-  std::memcpy(dst, ring + off, first);
+  auto *d = static_cast<uint8_t *>(dst);
+#ifdef IRONLARK_TSAN
+  auto copy_atomic_r = [](uint8_t *out, uint8_t *in, size_t len) {
+    size_t i = 0;
+    while (i < len && (reinterpret_cast<uintptr_t>(in + i) & 7u) != 0) {
+      out[i] = std::atomic_ref<uint8_t>(in[i]).load(std::memory_order_relaxed);
+      ++i;
+    }
+    for (; i + 8 <= len; i += 8) {
+      uint64_t v = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(in + i)).load(std::memory_order_relaxed);
+      std::memcpy(out + i, &v, 8);
+    }
+    for (; i < len; ++i) out[i] = std::atomic_ref<uint8_t>(in[i]).load(std::memory_order_relaxed);
+  };
+  uint8_t *mring = const_cast<uint8_t *>(ring);
+  copy_atomic_r(d, mring + off, first);
+  if (first < n) copy_atomic_r(d + first, mring, n - first);
+#else
+  std::memcpy(d, ring + off, first);
   if (first < n) {
-    std::memcpy(static_cast<uint8_t *>(dst) + first, ring, n - first);
+    std::memcpy(d + first, ring, n - first);
   }
+#endif
 }
 
 inline std::string normalize_shm_name(const std::string &name) {
@@ -169,18 +216,18 @@ public:
   ShmWriter(const std::string &name, const ShmStaticMeta &meta)
       : name_(normalize_shm_name(name)) {
     ::shm_unlink(name_.c_str());
-    fd_ = ::shm_open(name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
-    if (fd_ < 0) {
+    int fd = ::shm_open(name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) {
       throw std::runtime_error("shm_open(" + name_ + ") failed: " + std::strerror(errno));
     }
-    if (::ftruncate(fd_, static_cast<off_t>(kShmTotalBytes)) != 0) {
-      ::close(fd_);
+    if (::ftruncate(fd, static_cast<off_t>(kShmTotalBytes)) != 0) {
+      ::close(fd);
       ::shm_unlink(name_.c_str());
       throw std::runtime_error(std::string("ftruncate shm failed: ") + std::strerror(errno));
     }
-    void *p = ::mmap(nullptr, kShmTotalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+    void *p = ::mmap(nullptr, kShmTotalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ::close(fd);
     if (p == MAP_FAILED) {
-      ::close(fd_);
       ::shm_unlink(name_.c_str());
       throw std::runtime_error(std::string("mmap shm failed: ") + std::strerror(errno));
     }
@@ -225,7 +272,7 @@ public:
         if (hdr_->readers[i].state.load(std::memory_order_acquire) != 1 ||
             hdr_->readers[i].lossless.load(std::memory_order_relaxed) == 0)
           continue;
-        if (wpos - hdr_->readers[i].read_pos.load(std::memory_order_acquire) + frame_bytes > kShmRingBytes - 64)
+        if (wpos - hdr_->readers[i].read_pos.load(std::memory_order_seq_cst) + frame_bytes > kShmRingBytes - 64)
           return true;
       }
       return false;
@@ -236,10 +283,14 @@ public:
     while (is_blocked()) {
       if (std::chrono::steady_clock::now() >= deadline) return false;
       uint32_t seq = hdr_->space_seq.load(std::memory_order_acquire);
-      hdr_->writer_waiting.fetch_add(1, std::memory_order_acq_rel);
+      hdr_->writer_waiting.fetch_add(1, std::memory_order_seq_cst);
       if (is_blocked()) futex_wait(&hdr_->space_seq, seq, 10);
       hdr_->writer_waiting.fetch_sub(1, std::memory_order_acq_rel);
     }
+
+    // Publish reserve cursor BEFORE overwriting ring bytes so lossy readers immediately detect lapping.
+    hdr_->write_reserve_pos.store(wpos + frame_bytes, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 
     WireHeader wh;
     wh.magic[0] = 'I';
@@ -264,9 +315,9 @@ public:
     }
 
     hdr_->msg_count.fetch_add(1, std::memory_order_relaxed);
-    hdr_->write_pos.store(wpos + frame_bytes, std::memory_order_release);
+    hdr_->write_pos.store(wpos + frame_bytes, std::memory_order_seq_cst);
     hdr_->futex_seq.fetch_add(1, std::memory_order_release);
-    if (hdr_->waiters.load(std::memory_order_acquire) > 0) {
+    if (hdr_->waiters.load(std::memory_order_seq_cst) > 0) {
       futex_wake_all(&hdr_->futex_seq);
     }
     return true;
@@ -276,7 +327,7 @@ public:
   // Returns acknowledged count (or -1 if a lossless reader timed out without acknowledging).
   int64_t finish_and_wait(uint32_t end_code, int timeout_ms, bool *had_lossless = nullptr) {
     if (!hdr_) return -1;
-    hdr_->ended.store(end_code, std::memory_order_release);
+    hdr_->ended.store(end_code, std::memory_order_seq_cst);
     hdr_->futex_seq.fetch_add(1, std::memory_order_release);
     futex_wake_all(&hdr_->futex_seq);
 
@@ -294,6 +345,10 @@ public:
         uint32_t st = hdr_->readers[i].state.load(std::memory_order_acquire);
         if (st == 0) continue;
         any_reader = true;
+        if (st == 3) {
+          lossless_pending = true;
+          continue;
+        }
         if (hdr_->readers[i].lossless.load(std::memory_order_acquire) == 0) continue;
         any_lossless = true;
         if (st != 2) {
@@ -327,10 +382,6 @@ public:
       hdr_ = nullptr;
       ring_ = nullptr;
     }
-    if (fd_ >= 0) {
-      ::close(fd_);
-      fd_ = -1;
-    }
     if (!name_.empty()) {
       ::shm_unlink(name_.c_str());
       name_.clear();
@@ -339,7 +390,6 @@ public:
 
 private:
   std::string name_;
-  int fd_ = -1;
   uint8_t *base_ = nullptr;
   ShmHeader *hdr_ = nullptr;
   uint8_t *ring_ = nullptr;
@@ -385,19 +435,20 @@ public:
       }
       for (int i = 0; i < kShmMaxReaders; ++i) {
         uint32_t zero = 0;
-        if (!hdr->readers[i].state.compare_exchange_strong(zero, 1, std::memory_order_acq_rel)) continue;
-        fd_ = fd;
+        if (!hdr->readers[i].state.compare_exchange_strong(zero, 3, std::memory_order_acq_rel)) continue;
+        ::close(fd);  // mmap holds the kernel reference; closing fd saves an FD slot.
         base_ = static_cast<uint8_t *>(p);
         hdr_ = hdr;
         ring_ = base_ + kShmHeaderBytes;
         slot_ = i;
         lossless_ = lossless;
         hdr_->readers[i].pid.store(::getpid(), std::memory_order_relaxed);
-        hdr_->readers[i].lossless.store(lossless ? 1u : 0u, std::memory_order_release);
+        hdr_->readers[i].lossless.store(lossless ? 1u : 0u, std::memory_order_relaxed);
         uint64_t start_pos = lossless ? 0ULL : hdr_->write_pos.load(std::memory_order_acquire);
         read_pos_ = start_pos;
-        hdr_->readers[i].read_pos.store(start_pos, std::memory_order_release);
-        hdr_->readers[i].acked_count.store(0, std::memory_order_release);
+        hdr_->readers[i].read_pos.store(start_pos, std::memory_order_relaxed);
+        hdr_->readers[i].acked_count.store(0, std::memory_order_relaxed);
+        hdr_->readers[i].state.store(1, std::memory_order_release);
         return true;
       }
       ::munmap(p, kShmTotalBytes);
@@ -421,15 +472,28 @@ public:
       if (cancel && cancel->load(std::memory_order_acquire)) return ReadStatus::Eof;
       uint64_t wpos = hdr_->write_pos.load(std::memory_order_acquire);
       if (read_pos_ < wpos) {
-        WireHeader wh;
-        ring_read_bytes(ring_, read_pos_, &wh, sizeof(wh));
-        if (!lossless_ && hdr_->write_pos.load(std::memory_order_acquire) - read_pos_ > kShmRingBytes - 65536) {
+        auto resync = [&] {
           read_pos_ = hdr_->write_pos.load(std::memory_order_acquire);
           hdr_->readers[slot_].read_pos.store(read_pos_, std::memory_order_release);
+          ++lapped_count_;
+        };
+        if (is_lapped()) {
+          resync();
+          continue;
+        }
+        WireHeader wh;
+        ring_read_bytes(ring_, read_pos_, &wh, sizeof(wh));
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (is_lapped()) {
+          resync();
           continue;
         }
         if (wh.magic[0] != 'I' || wh.magic[1] != 'R' || wh.magic[2] != 'L' || wh.magic[3] != 'K' ||
             wh.length >= kShmRingBytes - sizeof(WireHeader)) {
+          if (!lossless_) {
+            resync();
+            continue;
+          }
           return ReadStatus::Error;
         }
         const size_t frame_bytes = align8(sizeof(WireHeader) + wh.length);
@@ -438,6 +502,7 @@ public:
         auto copy_payload = [&](void *dst, size_t max_len) -> size_t {
           size_t n = std::min(static_cast<size_t>(wh.length), max_len);
           if (n > 0) ring_read_bytes(ring_, payload_pos, dst, n);
+          std::atomic_thread_fence(std::memory_order_seq_cst);
           if (is_lapped()) {
             torn = true;
             return 0;
@@ -446,15 +511,14 @@ public:
         };
         on_payload(wh, copy_payload);
 
-        if (torn) {
-          read_pos_ = hdr_->write_pos.load(std::memory_order_acquire);
-          hdr_->readers[slot_].read_pos.store(read_pos_, std::memory_order_release);
+        if (torn || is_lapped()) {
+          resync();
           continue;
         }
         read_pos_ += frame_bytes;
         ++count_;
-        hdr_->readers[slot_].read_pos.store(read_pos_, std::memory_order_release);
-        if (lossless_ && hdr_->writer_waiting.load(std::memory_order_acquire) > 0) {
+        hdr_->readers[slot_].read_pos.store(read_pos_, std::memory_order_seq_cst);
+        if (lossless_ && hdr_->writer_waiting.load(std::memory_order_seq_cst) > 0) {
           hdr_->space_seq.fetch_add(1, std::memory_order_release);
           futex_wake_all(&hdr_->space_seq);
         }
@@ -470,9 +534,9 @@ public:
 
       if (timeout_ms == 0) return ReadStatus::Timeout;
       uint32_t seq = hdr_->futex_seq.load(std::memory_order_acquire);
-      hdr_->waiters.fetch_add(1, std::memory_order_acq_rel);
-      if (read_pos_ == hdr_->write_pos.load(std::memory_order_acquire) &&
-          hdr_->ended.load(std::memory_order_acquire) == 0) {
+      hdr_->waiters.fetch_add(1, std::memory_order_seq_cst);
+      if (read_pos_ == hdr_->write_pos.load(std::memory_order_seq_cst) &&
+          hdr_->ended.load(std::memory_order_seq_cst) == 0) {
         futex_wait(&hdr_->futex_seq, seq, timeout_ms);
       }
       hdr_->waiters.fetch_sub(1, std::memory_order_acq_rel);
@@ -484,6 +548,7 @@ public:
   }
 
   uint64_t count() const { return count_; }
+  uint64_t lapped_count() const { return lapped_count_; }
 
   void mark_finished() {
     if (hdr_ && slot_ >= 0) {
@@ -503,19 +568,16 @@ public:
       hdr_ = nullptr;
       ring_ = nullptr;
     }
-    if (fd_ >= 0) {
-      ::close(fd_);
-      fd_ = -1;
-    }
   }
 
 private:
   bool is_lapped() const noexcept {
-    return !lossless_ && hdr_->write_pos.load(std::memory_order_acquire) - read_pos_ > kShmRingBytes - 65536;
+    if (lossless_) return false;
+    uint64_t rpos = hdr_->write_reserve_pos.load(std::memory_order_acquire);
+    return rpos > read_pos_ && (rpos - read_pos_) > kShmRingBytes;
   }
 
   std::string name_;
-  int fd_ = -1;
   uint8_t *base_ = nullptr;
   ShmHeader *hdr_ = nullptr;
   uint8_t *ring_ = nullptr;
@@ -523,6 +585,7 @@ private:
   bool lossless_ = false;
   uint64_t read_pos_ = 0;
   uint64_t count_ = 0;
+  uint64_t lapped_count_ = 0;
 };
 
 }  // namespace ironlark

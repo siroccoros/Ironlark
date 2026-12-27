@@ -23,7 +23,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bash ca-certificates curl git zstd \
-      clang lld python3 python3-venv python3-numpy \
+      clang libclang-rt-18-dev lld python3 python3-venv python3-numpy \
       libassimp-dev libzstd-dev libfreetype-dev libpng-dev libjpeg-dev zlib1g-dev libfontconfig1 \
       libglib2.0-0 libdbus-1-3 libgssapi-krb5-2 libsm6 libice6 libx11-xcb1 \
       libwayland-client0 libwayland-cursor0 libwayland-egl1 \

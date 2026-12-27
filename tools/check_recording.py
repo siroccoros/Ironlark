@@ -19,7 +19,6 @@ sensor_check.json beside the bag; exits nonzero on failure.
 
 import json
 import math
-import re
 import struct
 import sys
 from pathlib import Path
@@ -33,55 +32,44 @@ WALL = {"x": (5.0, 7.0), "y": (-2.2, 2.2), "z": (0.05, 3.0)}
 LIMITS = {"distance_error_m": 0.05, "normal_error_deg": 2.0, "camera_agreement": 0.95, "background_red": 0.05}
 NOISE_BAND = (0.5, 1.5)  # measured spread over the rig's configured noise (config/sensors.json)
 GRAVITY = 9.81
-TOPICS = [
-    "/clock",
-    "/imu/data",
-    "/lidar/points",
-    "/camera/image_raw",
-    "/camera/camera_info",
-    "/tf_static",
-    "/ground_truth/pose",
-    "/ground_truth/velocity",
-]
+STREAMS = ["clock", "imu", "lidar", "camera", "truth", "meta"]
 GROUND_M, CLIMB_M = 0.2, 2.5  # on the ground; past it, the flight climbed (tests/flight_smoke.py's bounds)
 
 
 def periods(step_ms, config):
-    """Each periodic topic's period in nanoseconds: the clock every physics step, ground truth with
-    the IMU (controllers/flight_bridge/flight_bridge.cpp)."""
-    ms = {"/clock": step_ms}
-    for topics, sensor in (
-        (("/imu/data", "/ground_truth/pose", "/ground_truth/velocity"), "imu"),
-        (("/lidar/points",), "lidar"),
-        (("/camera/image_raw", "/camera/camera_info"), "camera"),
-    ):
-        for topic in topics:
-            ms[topic] = round(1000 / config[sensor]["rate_hz"])
-    return {topic: value * 1_000_000 for topic, value in ms.items()}
+    """Each periodic wire stream's period in nanoseconds: clock every physics step, truth with IMU."""
+    ms = {
+        "clock": step_ms,
+        "imu": round(1000 / config["imu"]["rate_hz"]),
+        "truth": round(1000 / config["imu"]["rate_hz"]),
+        "lidar": round(1000 / config["lidar"]["rate_hz"]),
+        "camera": round(1000 / config["camera"]["rate_hz"]),
+    }
+    return {stream: value * 1_000_000 for stream, value in ms.items()}
 
 
 def completeness(stamps, periods, heights):
-    """Problems with the recording's completeness, none if it is complete: stamps holds each topic's
+    """Problems with the recording's completeness, none if it is complete: stamps holds each stream's
     message stamps (ns) in bag order, heights the ground truth heights in order."""
     problems = []
-    for topic in TOPICS:
-        if not stamps.get(topic):
-            problems.append(f"{topic}: no messages")
-    clock = stamps.get("/clock")
-    for topic, period in periods.items():
-        series = stamps.get(topic)
+    for stream in STREAMS:
+        if not stamps.get(stream):
+            problems.append(f"{stream}: no messages")
+    clock = stamps.get("clock")
+    for stream, period in periods.items():
+        series = stamps.get(stream)
         if not series or not clock:
             continue
         steps = [b - a for a, b in zip(series, series[1:])]
         if any(step != period for step in steps):
             missing = sum(step // period - 1 for step in steps if step > period)
             problems.append(
-                f"{topic}: {missing} missing and {sum(step < period for step in steps)} "
+                f"{stream}: {missing} missing and {sum(step < period for step in steps)} "
                 f"out of order or repeated, at {period // 1_000_000} ms"
             )
         if not 0 <= series[0] - clock[0] < period or not 0 <= clock[-1] - series[-1] < period:
             problems.append(
-                f"{topic}: covers {series[0] / 1e9:.3f}-{series[-1] / 1e9:.3f} s, "
+                f"{stream}: covers {series[0] / 1e9:.3f}-{series[-1] / 1e9:.3f} s, "
                 f"the clock {clock[0] / 1e9:.3f}-{clock[-1] / 1e9:.3f} s"
             )
     if heights and not (heights[0] <= GROUND_M and max(heights) >= CLIMB_M and heights[-1] <= GROUND_M):
@@ -201,7 +189,7 @@ def solve3(m, v):
 
 
 def _iter_ilbag(bag_dir):
-    """Stream (sensors_cfg, kind, time_ns, payload_bytes) from a native Zstd recording.ilbag."""
+    """Stream (step_ms, sensors_cfg, kind, time_ns, payload_bytes) from a native Zstd recording.ilbag."""
     import subprocess
 
     ilbag = ROOT / "tools/ilbag"
@@ -211,7 +199,7 @@ def _iter_ilbag(bag_dir):
         hdr = stdout.read(24)
         if len(hdr) < 24 or hdr[:8] != b"ILBAG01\x00":
             raise RuntimeError(f"Invalid ilbag header in {bag_dir}")
-        _, _, json_len, _ = struct.unpack("<IIII", hdr[8:24])
+        _, step_ms, json_len, _ = struct.unpack("<IIII", hdr[8:24])
         cfg = json.loads(stdout.read(json_len).decode("utf-8")) if json_len else {}
         wh_struct = struct.Struct("<4sBxxxqI")
         while True:
@@ -226,7 +214,7 @@ def _iter_ilbag(bag_dir):
             payload = stdout.read(length) if length else b""
             if len(payload) < length:
                 raise RuntimeError("Truncated payload in ilbag stream")
-            yield cfg, kind, time_ns, payload
+            yield step_ms, cfg, kind, time_ns, payload
     finally:
         stdout.close()
         rc = proc.wait()
@@ -238,10 +226,7 @@ def main():
     from sensing.frames import CAMERA_LINK_TO_OPTICAL, axis_angle_to_quaternion
 
     run = Path(sys.argv[1])
-    world = next((run / "worlds").glob("*.wbt")).read_text()
-    step_ms = int(re.search(r"basicTimeStep (\d+)", world).group(1))
-    config = json.loads((ROOT / "config/sensors.json").read_text())
-    expected = periods(step_ms, config)
+    fallback_cfg = json.loads((ROOT / "config/sensors.json").read_text())
     calibration_wall = json.loads((run / "manifest.json").read_text())["world"] == "empty"
     bag_dir = run / "bag"
     if not (bag_dir / "recording.ilbag").is_file():
@@ -250,49 +235,49 @@ def main():
     static, pose, speed = {}, None, 1e9
     scans, images, stamps, heights, at_rest, airborne = [], {}, {}, [], [], False
     bag_cfg = None
-    cam_fov = config["camera"]["field_of_view"]
+    bag_step_ms = 2
     vec10 = struct.Struct("<10d")
     dims2 = struct.Struct("<HH")
 
-    for cfg, kind, time_ns, payload in _iter_ilbag(bag_dir):
+    for step_ms, cfg, kind, time_ns, payload in _iter_ilbag(bag_dir):
         if bag_cfg is None:
-            bag_cfg = cfg or config
-            stamps["/tf_static"] = [None]
+            bag_step_ms = step_ms or 2
+            bag_cfg = cfg or fallback_cfg
+            stamps["meta"] = [None]
             for sensor_key in ("imu", "lidar", "camera"):
                 s = bag_cfg[sensor_key]
                 static[s["frame_id"]] = (tuple(s["translation"]), axis_angle_to_quaternion(s["rotation"]))
             static[bag_cfg["camera"]["optical_frame_id"]] = ((0.0, 0.0, 0.0), CAMERA_LINK_TO_OPTICAL)
-            cam_fov = bag_cfg["camera"]["field_of_view"]
 
         if kind == 1:  # CLOCK
-            stamps.setdefault("/clock", []).append(time_ns)
+            stamps.setdefault("clock", []).append(time_ns)
         elif kind == 2:  # IMU
-            stamps.setdefault("/imu/data", []).append(time_ns)
+            stamps.setdefault("imu", []).append(time_ns)
             if not airborne and speed < 0.01 and time_ns >= 1_000_000_000:
                 qx, qy, qz, qw, gx, gy, gz, ax, ay, az = vec10.unpack_from(payload, 0)
                 at_rest.append(((ax, ay, az), (gx, gy, gz), (qx, qy, qz, qw)))
         elif kind == 5:  # TRUTH
-            stamps.setdefault("/ground_truth/pose", []).append(time_ns)
-            stamps.setdefault("/ground_truth/velocity", []).append(time_ns)
+            stamps.setdefault("truth", []).append(time_ns)
             px, py, pz, qx, qy, qz, qw, vx, vy, vz = vec10.unpack_from(payload, 0)
             pose = ((px, py, pz), (qx, qy, qz, qw))
             heights.append(pz)
             airborne = airborne or pz > GROUND_M
             speed = math.sqrt(vx * vx + vy * vy + vz * vz)
         elif kind == 3:  # LIDAR
-            stamps.setdefault("/lidar/points", []).append(time_ns)
+            stamps.setdefault("lidar", []).append(time_ns)
             if pose and pose[0][2] > 2.0 and speed < 0.3 and len(scans) < 20:
                 count = struct.unpack_from("<I", payload, 0)[0]
                 scans.append((time_ns, pose, count, payload[4:]))
-        elif kind == 4:  # IMAGE (+ camera_info at identical stamp)
-            stamps.setdefault("/camera/image_raw", []).append(time_ns)
-            stamps.setdefault("/camera/camera_info", []).append(time_ns)
+        elif kind == 4:  # IMAGE
+            stamps.setdefault("camera", []).append(time_ns)
             if any(s[0] == time_ns for s in scans):
                 w, h = dims2.unpack_from(payload, 0)
                 images[time_ns] = (w, h, w * 4, payload[4:])
 
+    bag_cfg = bag_cfg or fallback_cfg
+    expected = periods(bag_step_ms, bag_cfg)
     comp_problems = completeness(stamps, expected, heights)
-    problems = comp_problems or imu_problems(at_rest, config)
+    problems = comp_problems or imu_problems(at_rest, bag_cfg)
     if problems or not calibration_wall:
         report = {
             "complete": not comp_problems,
@@ -308,7 +293,7 @@ def main():
     camera_t, camera_q = static["camera_link"]
     optical_q = static["camera_optical_frame"][1]
     cw, ch = bag_cfg["camera"]["width"], bag_cfg["camera"]["height"]
-    f = cw / (2.0 * math.tan(cam_fov / 2.0))
+    f = cw / (2.0 * math.tan(bag_cfg["camera"]["field_of_view"] / 2.0))
     fx, cx, fy, cy = f, cw / 2.0, f, ch / 2.0
 
     def red(world, base_t, base_q, image):
@@ -362,7 +347,7 @@ def main():
 
     report = {
         "complete": True,
-        "messages": {topic: len(stamps.get(topic, ())) for topic in TOPICS},
+        "messages": {stream: len(stamps.get(stream, ())) for stream in STREAMS},
         "imu_samples_at_rest": len(at_rest),
         "hovering_scans": len(scans),
         "wall_returns": len(wall),
@@ -370,7 +355,7 @@ def main():
         "distance_error_m": round(abs(distance - WALL_X), 4),
         "normal_error_deg": round(angle, 3),
         "plane_residual_m": round(residual, 4),
-        "residual_over_noise": round(residual / config["lidar"]["noise"], 3),
+        "residual_over_noise": round(residual / bag_cfg["lidar"]["noise"], 3),
         "camera_points": len(seen["wall"]),
         "camera_agreement": share(seen["wall"]),
         "ground_points": len(seen["ground"]),

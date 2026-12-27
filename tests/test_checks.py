@@ -21,6 +21,8 @@ from worlds import generate  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "tests"))
 import flight_smoke  # noqa: E402
+import mission_eval  # noqa: E402
+import motion_quality  # noqa: E402
 
 loader = SourceFileLoader("launcher", str(ROOT / "ironlark"))
 launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader("launcher", loader))
@@ -28,31 +30,31 @@ loader.exec_module(launcher)
 
 
 def bag(**extra):
-    topics = {topic: [f"{topic}-{i}".encode() for i in range(2)] for topic in check_replay.TOPICS}
-    topics.update(extra)
-    return topics
+    streams = {stream: [f"{stream}-{i}".encode() for i in range(2)] for stream in check_replay.STREAMS}
+    streams.update(extra)
+    return streams
 
 
 class Replay(unittest.TestCase):
     def test_identical_bags_pass(self):
         self.assertTrue(check_replay.compare(bag(), bag())["passed"])
 
-    def test_a_topic_missing_from_both_bags_fails(self):
+    def test_a_stream_missing_from_both_bags_fails(self):
         original, replayed = bag(), bag()
-        del original["/lidar/points"], replayed["/lidar/points"]
+        del original["lidar"], replayed["lidar"]
         report = check_replay.compare(original, replayed)
         self.assertFalse(report["passed"])
-        self.assertEqual(report["topics"]["/lidar/points"], {"recorded": 0, "replayed": 0, "equal": False})
+        self.assertEqual(report["streams"]["lidar"], {"recorded": 0, "replayed": 0, "equal": False})
 
     def test_a_message_lost_in_the_replay_fails_where_it_was_lost(self):
-        report = check_replay.compare(bag(), bag(**{"/imu/data": [b"/imu/data-0"]}))
+        report = check_replay.compare(bag(), bag(imu=[b"imu-0"]))
         self.assertFalse(report["passed"])
-        self.assertEqual(report["topics"]["/imu/data"]["first_difference"], 1)
+        self.assertEqual(report["streams"]["imu"]["first_difference"], 1)
 
     def test_a_changed_payload_fails_although_the_count_matches(self):
-        report = check_replay.compare(bag(), bag(**{"/camera/image_raw": [b"/camera/image_raw-0", b"other"]}))
+        report = check_replay.compare(bag(), bag(camera=[b"camera-0", b"other"]))
         self.assertFalse(report["passed"])
-        self.assertEqual(report["topics"]["/camera/image_raw"]["first_difference"], 1)
+        self.assertEqual(report["streams"]["camera"]["first_difference"], 1)
 
 
 class Recording(unittest.TestCase):
@@ -60,25 +62,23 @@ class Recording(unittest.TestCase):
 
     def stamps(self, seconds=2.0):
         end = int(seconds * 1e9)
-        out = {topic: list(range(period, end + 1, period)) for topic, period in self.PERIODS.items()}
-        out["/tf_static"] = [None]
+        out = {stream: list(range(period, end + 1, period)) for stream, period in self.PERIODS.items()}
+        out["meta"] = [None]
         return out
 
     def problems(self, stamps, heights=(0.05, 3.0, 0.05)):
         return check_recording.completeness(stamps, self.PERIODS, list(heights))
 
     def test_periods_come_from_the_rig_and_the_physics_step(self):
-        ms = {topic: period // 1_000_000 for topic, period in self.PERIODS.items()}
+        ms = {stream: period // 1_000_000 for stream, period in self.PERIODS.items()}
         self.assertEqual(
             ms,
             {
-                "/clock": 2,
-                "/imu/data": 4,
-                "/ground_truth/pose": 4,
-                "/ground_truth/velocity": 4,
-                "/lidar/points": 100,
-                "/camera/image_raw": 20,
-                "/camera/camera_info": 20,
+                "clock": 2,
+                "imu": 4,
+                "truth": 4,
+                "lidar": 100,
+                "camera": 20,
             },
         )
 
@@ -87,26 +87,26 @@ class Recording(unittest.TestCase):
 
     def test_a_missing_message_is_counted(self):
         stamps = self.stamps()
-        del stamps["/imu/data"][100:103]
-        self.assertEqual(self.problems(stamps), ["/imu/data: 3 missing and 0 out of order or repeated, at 4 ms"])
+        del stamps["imu"][100:103]
+        self.assertEqual(self.problems(stamps), ["imu: 3 missing and 0 out of order or repeated, at 4 ms"])
 
     def test_a_repeated_message_fails(self):
         stamps = self.stamps()
-        stamps["/camera/image_raw"].insert(5, stamps["/camera/image_raw"][5])
-        self.assertIn("/camera/image_raw: 0 missing and 1 out of order or repeated, at 20 ms", self.problems(stamps))
+        stamps["camera"].insert(5, stamps["camera"][5])
+        self.assertIn("camera: 0 missing and 1 out of order or repeated, at 20 ms", self.problems(stamps))
 
-    def test_a_topic_without_messages_fails(self):
+    def test_a_stream_without_messages_fails(self):
         stamps = self.stamps()
-        stamps["/tf_static"] = []
-        self.assertEqual(self.problems(stamps), ["/tf_static: no messages"])
+        stamps["meta"] = []
+        self.assertEqual(self.problems(stamps), ["meta: no messages"])
 
-    def test_a_topic_that_starts_late_or_ends_early_fails(self):
+    def test_a_stream_that_starts_late_or_ends_early_fails(self):
         stamps = self.stamps()
-        stamps["/lidar/points"] = stamps["/lidar/points"][2:]
-        stamps["/camera/image_raw"] = stamps["/camera/image_raw"][:-2]
+        stamps["lidar"] = stamps["lidar"][2:]
+        stamps["camera"] = stamps["camera"][:-2]
         problems = self.problems(stamps)
-        self.assertTrue(any(p.startswith("/lidar/points: covers 0.300") for p in problems), problems)
-        self.assertTrue(any(p.startswith("/camera/image_raw: covers") for p in problems), problems)
+        self.assertTrue(any(p.startswith("lidar: covers 0.300") for p in problems), problems)
+        self.assertTrue(any(p.startswith("camera: covers") for p in problems), problems)
 
     def test_a_recording_without_the_whole_flight_fails(self):
         for heights in ((0.05, 1.0, 0.05), (3.0, 3.0, 0.05), (0.05, 3.0, 2.0)):
@@ -250,6 +250,168 @@ class Flight(unittest.TestCase):
         truth = self.trajectory()
         with self.assertRaisesRegex(RuntimeError, "clock mismatch"):
             flight_smoke.judge(truth, truth[-1]["time"] + 2.0)
+
+    def test_instance_endpoint_port(self):
+        self.assertEqual(flight_smoke.endpoint_for_instance(0), "tcp:127.0.0.1:5760")
+        self.assertEqual(flight_smoke.endpoint_for_instance(3), "tcp:127.0.0.1:5790")
+        self.assertEqual(flight_smoke.endpoint_for_instance(3, "tcp:127.0.0.1:6000"), "tcp:127.0.0.1:6000")
+
+
+class MissionEval(unittest.TestCase):
+    def _fixture(self):
+        sim_meta = {"interior_box": {"x": [10.0, 30.0], "y": [-8.0, 8.0], "z": [0.0, 5.0]}}
+        truth = []
+        # 0..2s takeoff at (0,0), 2..12s fly into interior x=0->22 and sway y=-2..+2, 12..18s return & land at (0,0)
+        for i in range(181):
+            t = round(i * 0.1, 1)
+            if t < 2.0:
+                x, y, z = 0.0, 0.0, 0.05 + 1.075 * t
+            elif t < 12.0:
+                u = (t - 2.0) / 10.0
+                x = 22.0 * u
+                y = 2.5 * math.sin(u * math.pi * 2.0)
+                z = 2.2
+            elif t < 16.0:
+                u = (t - 12.0) / 4.0
+                x = 22.0 * (1.0 - u)
+                y = 0.0
+                z = 2.2
+            else:
+                u = (t - 16.0) / 2.0
+                x, y, z = 0.0, 0.0, max(0.05, 2.2 * (1.0 - u))
+            denied = x >= 10.0
+            truth.append(
+                {
+                    "time": t,
+                    "position": [x, y, z],
+                    "velocity": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "orientation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.99],
+                    "gps_denied": denied,
+                    "contacts": [],
+                }
+            )
+        lio = [{"time": s["time"], "position": [s["position"][0] + 0.03, s["position"][1], s["position"][2]]} for s in truth]
+        report = {
+            "passed": True,
+            "frontiers_visited": 2,
+            "interior_free_volume_m3": 240.0,
+            "gps_lost_observed": True,
+            "ekf_source_switches": [{"sim_time": 6.5, "source": 2}, {"sim_time": 14.5, "source": 1}],
+        }
+        return truth, lio, report, sim_meta
+
+    def test_lio_error_against_truth(self):
+        truth, lio, _, _ = self._fixture()
+        rmse, mx = mission_eval.lio_error_against_truth(truth, lio)
+        self.assertAlmostEqual(rmse, 0.03, places=3)
+        self.assertAlmostEqual(mx, 0.03, places=3)
+        self.assertEqual(mission_eval.lio_error_against_truth([], lio), (None, None))
+
+    def test_judge_mission_passes(self):
+        truth, lio, report, sim_meta = self._fixture()
+        res = mission_eval.judge_mission(truth, lio, report, sim_meta)
+        self.assertGreaterEqual(res["interior_travel_m"], 15.0)
+        self.assertEqual(res["ekf_source_switches"], 2)
+        self.assertLessEqual(res["return_home_error_m"], 0.1)
+
+    def test_judge_mission_rejects_faults(self):
+        truth, lio, report, sim_meta = self._fixture()
+        with self.assertRaisesRegex(RuntimeError, "critical fault"):
+            mission_eval.judge_mission(truth, lio, report, sim_meta, status_texts=["EKF Failsafe"])
+
+        bad_flip = [dict(s, orientation=[1, 0, 0, 0, 1, 0, 0, 0, 0.1]) if i == 50 else s for i, s in enumerate(truth)]
+        with self.assertRaisesRegex(RuntimeError, "flipped or crashed"):
+            mission_eval.judge_mission(bad_flip, lio, report, sim_meta)
+
+        with self.assertRaisesRegex(RuntimeError, "Source Set 2"):
+            mission_eval.judge_mission(truth, lio, report | {"ekf_source_switches": [{"source": 1}]}, sim_meta)
+
+        bad_lio = [{"time": s["time"], "position": [s["position"][0] + 1.5, s["position"][1], s["position"][2]]} for s in truth]
+        with self.assertRaisesRegex(RuntimeError, "Odometry accuracy"):
+            mission_eval.judge_mission(truth, bad_lio, report, sim_meta)
+
+        bad_home = truth[:-1] + [dict(truth[-1], position=[3.0, 0.0, 0.05])]
+        with self.assertRaisesRegex(RuntimeError, "return to home pad"):
+            mission_eval.judge_mission(bad_home, lio, report, sim_meta)
+
+
+class MotionQuality(unittest.TestCase):
+    def test_merge_takes_worst_safety_and_mean_other(self):
+        r1 = {
+            "airborne_contacts": 0,
+            "min_clearance_m": 1.8,
+            "min_upright_cos": 0.99,
+            "lio_rmse_m": 0.06,
+            "speed_moving_mean": 1.2,
+            "airborne_s": 80.0,
+            "mission_passed": 1,
+            "stops": [{"overshoot_m": 0.02}],
+        }
+        r2 = {
+            "airborne_contacts": 2,
+            "min_clearance_m": 1.1,
+            "min_upright_cos": 0.94,
+            "lio_rmse_m": 0.14,
+            "speed_moving_mean": 1.6,
+            "airborne_s": 90.0,
+            "mission_passed": 0,
+            "stops": [{"overshoot_m": 0.05}],
+        }
+        merged = motion_quality.merge([r1, r2])
+        self.assertEqual(merged["repeats"], 2)
+        self.assertEqual(merged["airborne_contacts"], 2)
+        self.assertEqual(merged["min_clearance_m"], 1.1)
+        self.assertEqual(merged["min_upright_cos"], 0.94)
+        self.assertEqual(merged["lio_rmse_m"], 0.14)
+        self.assertEqual(merged["mission_passed"], 0)
+        self.assertAlmostEqual(merged["speed_moving_mean"], 1.4, places=3)
+        self.assertAlmostEqual(merged["airborne_s"], 85.0, places=3)
+        self.assertNotIn("stops", merged)
+
+    def test_measure_on_synthetic_run(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            truth_lines = []
+            for i in range(60):
+                t = round(i * 0.1, 1)
+                z = 2.2 if 5 <= i <= 50 else 0.05
+                x = max(0.0, (i - 5) * 0.15) if i <= 50 else 6.75
+                truth_lines.append(
+                    json.dumps(
+                        {
+                            "time": t,
+                            "position": [x, 0.0, z],
+                            "velocity": [1.5 if 5 <= i <= 50 else 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                            "orientation": [1, 0, 0, 0, 1, 0, 0, 0, 0.995],
+                            "gps_denied": False,
+                            "contacts": [],
+                        }
+                    )
+                )
+            (run / "ground_truth.jsonl").write_text("\n".join(truth_lines) + "\n")
+            (run / "telemetry.jsonl").write_text("")
+            (run / "autonomy_report.json").write_text(json.dumps({"events": [], "timing": {}}))
+            (run / "world-obstacles.json").write_text(
+                json.dumps(
+                    {
+                        "primitives": [
+                            {
+                                "type": "box",
+                                "name": "wall",
+                                "t": [3.0, 4.0, 2.0],
+                                "R": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                                "size": [1.0, 1.0, 4.0],
+                            }
+                        ]
+                    }
+                )
+            )
+            m = motion_quality.measure(run)
+            self.assertEqual(m["airborne_contacts"], 0)
+            self.assertGreater(m["min_clearance_m"], 3.0)
+            self.assertGreater(m["airborne_s"], 4.0)
 
 
 class WorldGen(unittest.TestCase):

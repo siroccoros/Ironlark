@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,7 @@ namespace {
 
 constexpr char kBagMagic[8] = {'I', 'L', 'B', 'A', 'G', '0', '1', '\0'};
 constexpr uint32_t kBagVersion = 1;
+constexpr uint32_t kMetaPrefixBytes = static_cast<uint32_t>(offsetof(ironlark::ShmStaticMeta, sensors_json_len));
 
 struct __attribute__((packed)) BagFileHeader {
   char magic[8];
@@ -65,10 +67,11 @@ int cmd_record(const std::string &shm_name, const fs::path &bag_dir) {
   fh.version = kBagVersion;
   fh.step_ms = static_cast<uint32_t>(meta.step_ms);
   fh.sensors_json_len = meta.sensors_json_len;
-  fh.reserved = 0;
+  fh.reserved = kMetaPrefixBytes;
 
   if (std::fwrite(&fh, sizeof(fh), 1, fp) != 1 ||
-      (fh.sensors_json_len > 0 && std::fwrite(meta.sensors_json, 1, fh.sensors_json_len, fp) != fh.sensors_json_len)) {
+      (fh.sensors_json_len > 0 && std::fwrite(meta.sensors_json, 1, fh.sensors_json_len, fp) != fh.sensors_json_len) ||
+      std::fwrite(&meta, kMetaPrefixBytes, 1, fp) != 1) {
     std::fprintf(stderr, "ilbag record: failed writing bag header\n");
     std::fclose(fp);
     return 1;
@@ -83,7 +86,7 @@ int cmd_record(const std::string &shm_name, const fs::path &bag_dir) {
   std::vector<uint8_t> out_buf(ZSTD_CStreamOutSize() * 4);
 
   uint64_t raw_bytes = 0;
-  uint64_t comp_bytes = sizeof(fh) + fh.sensors_json_len;
+  uint64_t comp_bytes = sizeof(fh) + fh.sensors_json_len + kMetaPrefixBytes;
   uint64_t counts[6] = {0};
   int64_t first_ns = -1, last_ns = -1;
 
@@ -158,15 +161,12 @@ int cmd_record(const std::string &shm_name, const fs::path &bag_dir) {
                  "  \"duration_s\": %.12g,\n"
                  "  \"raw_bytes\": %llu,\n"
                  "  \"compressed_bytes\": %llu,\n"
-                 "  \"topics\": {\n"
-                 "    \"/clock\": %llu,\n"
-                 "    \"/imu/data\": %llu,\n"
-                 "    \"/lidar/points\": %llu,\n"
-                 "    \"/camera/image_raw\": %llu,\n"
-                 "    \"/camera/camera_info\": %llu,\n"
-                 "    \"/tf_static\": 1,\n"
-                 "    \"/ground_truth/pose\": %llu,\n"
-                 "    \"/ground_truth/velocity\": %llu\n"
+                 "  \"streams\": {\n"
+                 "    \"clock\": %llu,\n"
+                 "    \"imu\": %llu,\n"
+                 "    \"lidar\": %llu,\n"
+                 "    \"camera\": %llu,\n"
+                 "    \"truth\": %llu\n"
                  "  }\n"
                  "}\n",
                  kBagVersion, fh.step_ms, static_cast<unsigned long long>(total_msgs), dur_s,
@@ -175,8 +175,6 @@ int cmd_record(const std::string &shm_name, const fs::path &bag_dir) {
                  static_cast<unsigned long long>(counts[ironlark::KIND_IMU]),
                  static_cast<unsigned long long>(counts[ironlark::KIND_LIDAR]),
                  static_cast<unsigned long long>(counts[ironlark::KIND_IMAGE]),
-                 static_cast<unsigned long long>(counts[ironlark::KIND_IMAGE]),
-                 static_cast<unsigned long long>(counts[ironlark::KIND_TRUTH]),
                  static_cast<unsigned long long>(counts[ironlark::KIND_TRUTH]));
     std::fclose(mf);
   }
@@ -189,14 +187,16 @@ public:
     fp_ = std::fopen(bag_file.c_str(), "rb");
     if (!fp_) throw std::runtime_error("Cannot open " + bag_file.string());
     if (std::fread(&fh_, sizeof(fh_), 1, fp_) != 1 || std::memcmp(fh_.magic, kBagMagic, sizeof(kBagMagic)) != 0) {
-      std::fclose(fp_);
-      throw std::runtime_error("Invalid ilbag header in " + bag_file.string());
+      fail("Invalid ilbag header");
     }
     sensors_json_.resize(fh_.sensors_json_len);
     if (fh_.sensors_json_len > 0 &&
         std::fread(sensors_json_.data(), 1, fh_.sensors_json_len, fp_) != fh_.sensors_json_len) {
-      std::fclose(fp_);
-      throw std::runtime_error("Truncated sensors_json in " + bag_file.string());
+      fail("Truncated sensors_json");
+    }
+    if (fh_.reserved == kMetaPrefixBytes) {
+      if (std::fread(meta_prefix_, kMetaPrefixBytes, 1, fp_) != 1) fail("Truncated ShmStaticMeta");
+      has_meta_ = true;
     }
     dctx_ = ZSTD_createDCtx();
     in_buf_.resize(ZSTD_DStreamInSize() * 4);
@@ -210,6 +210,8 @@ public:
 
   const BagFileHeader &header() const { return fh_; }
   const std::string &sensors_json() const { return sensors_json_; }
+  bool has_meta() const { return has_meta_; }
+  const uint8_t *meta_prefix() const { return meta_prefix_; }
 
   bool read_exact(void *dst, size_t n, bool allow_eof_at_start) {
     uint8_t *out = static_cast<uint8_t *>(dst);
@@ -270,8 +272,18 @@ private:
     }
   }
 
+  [[noreturn]] __attribute__((noinline, cold)) void fail(const char *msg) {
+    if (fp_) {
+      std::fclose(fp_);
+      fp_ = nullptr;
+    }
+    throw std::runtime_error(msg);
+  }
+
   FILE *fp_ = nullptr;
   BagFileHeader fh_{};
+  uint8_t meta_prefix_[kMetaPrefixBytes]{};
+  bool has_meta_ = false;
   std::string sensors_json_;
   ZSTD_DCtx *dctx_ = nullptr;
   std::vector<uint8_t> in_buf_, out_buf_;
@@ -311,6 +323,15 @@ int cmd_info(const fs::path &bag_dir) {
 int cmd_play(const fs::path &bag_dir, const std::string &shm_name, int wait_readers, bool realtime) {
   BagDecompressor dec(bag_dir / "recording.ilbag");
   ironlark::ShmStaticMeta meta{};
+  if (dec.has_meta()) {
+    std::memcpy(&meta, dec.meta_prefix(), kMetaPrefixBytes);
+  } else {
+    meta.imu_q[3] = meta.lidar_q[3] = meta.cam_q[3] = 1.0;
+    meta.cam_opt_q[0] = -0.5;
+    meta.cam_opt_q[1] = 0.5;
+    meta.cam_opt_q[2] = -0.5;
+    meta.cam_opt_q[3] = 0.5;
+  }
   meta.step_ms = static_cast<int32_t>(dec.header().step_ms);
   size_t jlen = std::min(dec.sensors_json().size(), ironlark::kShmMaxSensorsJson - 1);
   meta.sensors_json_len = static_cast<uint32_t>(jlen);
@@ -368,7 +389,8 @@ int cmd_play(const fs::path &bag_dir, const std::string &shm_name, int wait_read
 // Stream raw header + decompressed WireHeader+payload stream to stdout for Python tools.
 int cmd_stream(const fs::path &bag_dir) {
   BagDecompressor dec(bag_dir / "recording.ilbag");
-  const auto &fh = dec.header();
+  BagFileHeader fh = dec.header();
+  fh.reserved = 0;
   if (std::fwrite(&fh, sizeof(fh), 1, stdout) != 1 ||
       (fh.sensors_json_len > 0 &&
        std::fwrite(dec.sensors_json().data(), 1, fh.sensors_json_len, stdout) != fh.sensors_json_len)) {
@@ -510,60 +532,28 @@ static inline void append_sha256(std::vector<uint8_t> &dst, const void *p1, size
   s.final(dst.data() + off);
 }
 
-// Compute per-topic SHA-256 digests directly in C++ without piping multi-GB frames to Python.
-// Topic order matches check_replay.TOPICS:
-// 0:/clock 1:/imu/data 2:/lidar/points 3:/camera/image_raw 4:/camera/camera_info
-// 5:/tf_static 6:/ground_truth/pose 7:/ground_truth/velocity
+// Compute per-stream SHA-256 digests directly in C++ without piping multi-GB frames to Python.
+// Stream order matches check_replay.STREAMS: 0:clock 1:imu 2:lidar 3:camera 4:truth 5:meta
 int cmd_digests(const fs::path &bag_dir) {
   BagDecompressor dec(bag_dir / "recording.ilbag");
-  std::vector<uint8_t> topics[8];
-  topics[0].reserve(32 * 32768);
-  topics[1].reserve(32 * 16384);
-  topics[2].reserve(32 * 1024);
-  topics[3].reserve(32 * 2048);
-  topics[4].reserve(32 * 2048);
-  topics[5].reserve(32);
-  topics[6].reserve(32 * 16384);
-  topics[7].reserve(32 * 16384);
-
+  std::vector<uint8_t> streams[6];
   if (!dec.sensors_json().empty()) {
-    append_sha256(topics[5], dec.sensors_json().data(), dec.sensors_json().size());
+    append_sha256(streams[5], dec.sensors_json().data(), dec.sensors_json().size());
   }
 
   ironlark::WireHeader wh;
   std::vector<uint8_t> payload;
   while (dec.next_frame(wh, payload)) {
-    switch (wh.kind) {
-      case ironlark::KIND_CLOCK:
-        append_sha256(topics[0], &wh, sizeof(wh));
-        break;
-      case ironlark::KIND_IMU:
-        append_sha256(topics[1], &wh, sizeof(wh), payload.data(), payload.size());
-        break;
-      case ironlark::KIND_LIDAR:
-        append_sha256(topics[2], &wh, sizeof(wh), payload.data(), payload.size());
-        break;
-      case ironlark::KIND_IMAGE:
-        append_sha256(topics[3], &wh, sizeof(wh), payload.data(), payload.size());
-        append_sha256(topics[4], &wh, 16, payload.data(), std::min<size_t>(payload.size(), 4));
-        break;
-      case ironlark::KIND_TRUTH:
-        append_sha256(topics[6], &wh, 16, payload.data(), std::min<size_t>(payload.size(), 56));
-        if (payload.size() >= 80) {
-          append_sha256(topics[7], &wh, 16, payload.data() + 56, 24);
-        } else {
-          append_sha256(topics[7], &wh, 16);
-        }
-        break;
-      default:
-        break;
+    if (wh.kind >= ironlark::KIND_CLOCK && wh.kind <= ironlark::KIND_TRUTH) {
+      append_sha256(streams[wh.kind - 1], &wh, sizeof(wh), payload.data(), payload.size());
     }
   }
 
-  for (int i = 0; i < 8; ++i) {
-    uint32_t count = static_cast<uint32_t>(topics[i].size() / 32);
+  for (int i = 0; i < 6; ++i) {
+    uint32_t count = static_cast<uint32_t>(streams[i].size() / 32);
     if (std::fwrite(&count, sizeof(count), 1, stdout) != 1) return 1;
-    if (!topics[i].empty() && std::fwrite(topics[i].data(), 1, topics[i].size(), stdout) != topics[i].size()) return 1;
+    if (!streams[i].empty() && std::fwrite(streams[i].data(), 1, streams[i].size(), stdout) != streams[i].size())
+      return 1;
   }
   std::fflush(stdout);
   return 0;
