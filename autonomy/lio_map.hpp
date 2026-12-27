@@ -160,7 +160,8 @@ private:
     size_t size = 0;
 
     explicit SubmapTable(size_t cap = 8192) : slots(cap) {
-      for (auto &s : slots) s.occupied = 0;
+      for (auto &s : slots)
+        s.occupied = 0;
     }
 
     static inline uint32_t hash_k(int64_t key, uint32_t mask) {
@@ -169,12 +170,14 @@ private:
 
     void rehash(size_t new_cap) {
       std::vector<SubmapCell> next(new_cap);
-      for (auto &s : next) s.occupied = 0;
+      for (auto &s : next)
+        s.occupied = 0;
       const uint32_t mask = static_cast<uint32_t>(new_cap - 1);
       for (const auto &c : slots) {
         if (!c.occupied) continue;
         uint32_t i = hash_k(c.key, mask);
-        while (next[i].occupied) i = (i + 1) & mask;
+        while (next[i].occupied)
+          i = (i + 1) & mask;
         next[i] = c;
       }
       slots.swap(next);
@@ -236,12 +239,14 @@ private:
         double dx = c.sx * inv_c - p[0], dy = c.sy * inv_c - p[1], dz = c.sz * inv_c - p[2];
         if (dx * dx + dy * dy + dz * dz <= r2_lim) kept_.push_back(c);
       }
-      for (auto &s : submap_.slots) s.occupied = 0;
+      for (auto &s : submap_.slots)
+        s.occupied = 0;
       submap_.size = 0;
       const uint32_t mask = static_cast<uint32_t>(submap_.slots.size() - 1);
       for (const auto &c : kept_) {
         uint32_t i = SubmapTable::hash_k(c.key, mask);
-        while (submap_.slots[i].occupied) i = (i + 1) & mask;
+        while (submap_.slots[i].occupied)
+          i = (i + 1) & mask;
         submap_.slots[i] = c;
         ++submap_.size;
       }

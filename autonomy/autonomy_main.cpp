@@ -555,8 +555,7 @@ public:
     double res = 0.5;
     perception_.map_slice_2d(1.1, 3.2, nx, ny, origin, res, map_slice_cells_);
     map_body_ = ironlark::gcs::encode_map_slice_json(nx, ny, origin, res, map_slice_cells_);
-    uint32_t crc =
-        ironlark::gcs::crc32_ieee(reinterpret_cast<const uint8_t *>(map_body_.data()), map_body_.size());
+    uint32_t crc = ironlark::gcs::crc32_ieee(reinterpret_cast<const uint8_t *>(map_body_.data()), map_body_.size());
     char et[16];
     std::snprintf(et, sizeof(et), "\"%08x\"", crc);
     map_etag_ = et;
@@ -867,7 +866,8 @@ public:
         int lo[3], hi[3];
         snap.world_to_idx({bounds.x0 + 5.0, bounds.y0, 2.0}, lo[0], lo[1], lo[2]);
         snap.world_to_idx({bounds.x1, bounds.y1, 2.5}, hi[0], hi[1], hi[2]);
-        for (int k = 0; k < 3; ++k) lo[k] = std::max(0, lo[k]);
+        for (int k = 0; k < 3; ++k)
+          lo[k] = std::max(0, lo[k]);
         hi[0] = std::min(snap.nx - 1, hi[0]);
         hi[1] = std::min(snap.ny - 1, hi[1]);
         hi[2] = std::min(snap.nz - 1, hi[2]);
@@ -892,9 +892,8 @@ public:
         size_t step = std::max<size_t>(1, pts.size() / 12);
         for (size_t i = 0, tried = 0; i < pts.size() && tried < 12; i += step, ++tried) {
           const Vec3 &cand = pts[i];
-          bool close = std::any_of(visited.begin(), visited.end(), [&](const Vec3 &v) {
-            return std::hypot(cand[0] - v[0], cand[1] - v[1]) < 3.2;
-          });
+          bool close = std::any_of(visited.begin(), visited.end(),
+                                   [&](const Vec3 &v) { return std::hypot(cand[0] - v[0], cand[1] - v[1]) < 3.2; });
           if (close) continue;
           if (!ironlark::nav::plan_path(snap, pos, cand, PLAN_Z, false, 1.35, 3500).empty()) {
             target = cand;
@@ -910,8 +909,7 @@ public:
       }
       if (!target) break;
 
-      double eff_budget =
-          frontiers_visited_.load(std::memory_order_relaxed) > 0 ? std::min(budget_s, 25.0) : budget_s;
+      double eff_budget = frontiers_visited_.load(std::memory_order_relaxed) > 0 ? std::min(budget_s, 25.0) : budget_s;
       double rem_budget = eff_budget - ((pilot_.has_sim_time() ? pilot_.sim_time() : 0.0) - start_sim);
       if (frontiers_visited_.load(std::memory_order_relaxed) > 0 && rem_budget < 8.0) break;
       double leg_timeout = std::clamp(rem_budget, 8.0, 28.0);
@@ -987,7 +985,8 @@ public:
     if (st != NavStatus::Reached) return {st, "Failed to reach cave entrance approach"};
 
     set_phase("ENTERING_INTERIOR");
-    st = fly_to_goal(brief_.interior_entry, {.tolerance = 1.0, .sim_timeout = 45.0, .through = true, .max_handoff = 1.8});
+    st = fly_to_goal(brief_.interior_entry,
+                     {.tolerance = 1.0, .sim_timeout = 45.0, .through = true, .max_handoff = 1.8});
     if (st != NavStatus::Reached) return {st, "Failed to enter cave interior"};
 
     set_phase("EXPLORING_INTERIOR");

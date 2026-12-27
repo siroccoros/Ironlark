@@ -278,10 +278,12 @@ inline Vec3 chord_tangent_at(const std::vector<Vec3> &P, const std::vector<doubl
   if (M <= 1) return {1.0, 0.0, 0.0};
   if (i == 0) {
     double inv = 1.0 / (s_raw[1] - s_raw[0]);
-    for (int k = 0; k < 3; ++k) d[k] = (P[1][k] - P[0][k]) * inv;
+    for (int k = 0; k < 3; ++k)
+      d[k] = (P[1][k] - P[0][k]) * inv;
   } else if (i + 1 == M) {
     double inv = 1.0 / (s_raw[M - 1] - s_raw[M - 2]);
-    for (int k = 0; k < 3; ++k) d[k] = (P[M - 1][k] - P[M - 2][k]) * inv;
+    for (int k = 0; k < 3; ++k)
+      d[k] = (P[M - 1][k] - P[M - 2][k]) * inv;
   } else {
     double hs = s_raw[i] - s_raw[i - 1];
     double hd = s_raw[i + 1] - s_raw[i];
@@ -289,7 +291,8 @@ inline Vec3 chord_tangent_at(const std::vector<Vec3> &P, const std::vector<doubl
     double a = -hd / (hs * sum);
     double b = (hd - hs) / (hs * hd);
     double c = hs / (hd * sum);
-    for (int k = 0; k < 3; ++k) d[k] = a * P[i - 1][k] + b * P[i][k] + c * P[i + 1][k];
+    for (int k = 0; k < 3; ++k)
+      d[k] = a * P[i - 1][k] + b * P[i][k] + c * P[i + 1][k];
   }
   double cn = std::max(kernels::v3_norm(d), 1e-12);
   return kernels::v3_scale(d, 1.0 / cn);
@@ -387,7 +390,8 @@ inline bool geometry_into(const std::vector<Vec3> &ctrl, Geometry &g, const MapV
   auto &s_raw = sc.s_raw;
   s_raw.resize(M);
   s_raw[0] = 0.0;
-  for (size_t i = 1; i < M; ++i) s_raw[i] = s_raw[i - 1] + kernels::v3_dist(P[i], P[i - 1]);
+  for (size_t i = 1; i < M; ++i)
+    s_raw[i] = s_raw[i - 1] + kernels::v3_dist(P[i], P[i - 1]);
   if (s_raw.back() < 1e-6) {
     set_point_geometry(g, P.back());
     return true;
@@ -423,7 +427,8 @@ inline bool geometry_into(const std::vector<Vec3> &ctrl, Geometry &g, const MapV
   double s_end = s_raw.back();
   g.s.clear();
   g.s.reserve(static_cast<size_t>(std::ceil(s_end / DS)) + 2);
-  for (double sv = 0.0; sv < s_end; sv += DS) g.s.push_back(sv);
+  for (double sv = 0.0; sv < s_end; sv += DS)
+    g.s.push_back(sv);
   if (g.s.empty() || s_end - g.s.back() > 1e-6) g.s.push_back(s_end);
 
   const size_t N = g.s.size();
@@ -434,7 +439,8 @@ inline bool geometry_into(const std::vector<Vec3> &ctrl, Geometry &g, const MapV
   size_t cursor = 0;
   for (size_t i = 0; i < N; ++i) {
     double sv = g.s[i];
-    while (cursor + 1 < M - 1 && s_raw[cursor + 1] < sv) ++cursor;
+    while (cursor + 1 < M - 1 && s_raw[cursor + 1] < sv)
+      ++cursor;
     double ds_i = s_raw[cursor + 1] - s_raw[cursor];
     double u = (ds_i > 1e-15) ? std::clamp((sv - s_raw[cursor]) / ds_i, 0.0, 1.0) : 0.0;
     for (int k = 0; k < 3; ++k) {
@@ -485,7 +491,8 @@ inline bool speed_limits_into(const MapView *view, const Geometry &geo, const Li
   if (N > 2) {
     auto &dk = sc.dk;
     gradient_1d(kappa_smooth, geo.s, dk);
-    for (double &d : dk) d = std::abs(d);
+    for (double &d : dk)
+      d = std::abs(d);
     auto &dk_smooth = sc.dk_smooth;
     dk_smooth.resize(N);
     for (size_t i = 0; i < N; ++i) {
@@ -521,10 +528,12 @@ inline bool speed_limits_into(const MapView *view, const Geometry &geo, const Li
         if (cap < v[i] - 1e-6) horizon_limited = true;
         v[i] = std::min(v[i], cap);
       }
-      for (size_t i = first_unk; i < N; ++i) v[i] = std::min(v[i], lim.v_unknown);
+      for (size_t i = first_unk; i < N; ++i)
+        v[i] = std::min(v[i], lim.v_unknown);
     }
   }
-  for (double &vi : v) vi = std::max(vi, 0.05);
+  for (double &vi : v)
+    vi = std::max(vi, 0.05);
   return horizon_limited;
 }
 
@@ -567,7 +576,8 @@ inline int headings_into(const Geometry &geo, const std::vector<double> &ps, dou
   auto &sc = traj_scratch();
   auto &heading = sc.heading;
   double max_flat = 0.0;
-  for (const auto &t : geo.T) max_flat = std::max(max_flat, std::hypot(t[0], t[1]));
+  for (const auto &t : geo.T)
+    max_flat = std::max(max_flat, std::hypot(t[0], t[1]));
   if (geo.s.size() <= 1 || max_flat < 0.3) {
     heading.assign(1, yaw0);
     return yaw_profile_into(heading, yaw0, rate0, lim);
@@ -594,7 +604,8 @@ inline int headings_into(const Geometry &geo, const std::vector<double> &ps, dou
     }
   }
   double target_hold = (hold_after > 0) ? heading[std::min(N - 1, static_cast<size_t>(hold_after - 1))] : yaw0;
-  for (size_t i = static_cast<size_t>(hold_after); i < N; ++i) heading[i] = target_hold;
+  for (size_t i = static_cast<size_t>(hold_after); i < N; ++i)
+    heading[i] = target_hold;
   return yaw_profile_into(heading, yaw0, rate0, lim);
 }
 
@@ -738,7 +749,8 @@ inline std::shared_ptr<Trajectory> rest(double t0, const Vec3 &p, double yaw) {
   tr->T = {tr->vec_slab_.get() + 1, 1};
   tr->K = {tr->vec_slab_.get() + 2, 1};
   tr->dbl_slab_ = std::make_unique<double[]>(7);
-  for (int i = 0; i < 7; ++i) tr->dbl_slab_[i] = 0.0;
+  for (int i = 0; i < 7; ++i)
+    tr->dbl_slab_[i] = 0.0;
   tr->dbl_slab_[5] = kernels::wrap_angle(yaw);
   tr->s = {tr->dbl_slab_.get(), 1};
   tr->kc = {tr->dbl_slab_.get() + 1, 1};
@@ -954,16 +966,19 @@ inline std::shared_ptr<Trajectory> build(const std::vector<Vec3> &poly, const St
           poly2.assign(pts.begin(), pts.end());
         }
         bool any_r = false;
-        for (size_t i = 1; i + 1 < radii.size(); ++i) any_r = any_r || (radii[i] > 0.0);
+        for (size_t i = 1; i + 1 < radii.size(); ++i)
+          any_r = any_r || (radii[i] > 0.0);
         if (!any_r) break;
         radii.assign(poly2.size(), 0.0);
         continue;
       }
 
       order.clear();
-      for (size_t i = 1; i + 1 < poly2.size(); ++i) order.push_back(i);
-      std::sort(order.begin(), order.end(),
-                [&](size_t a, size_t b) { return kernels::v3_dist(poly2[a], hit_pt) < kernels::v3_dist(poly2[b], hit_pt); });
+      for (size_t i = 1; i + 1 < poly2.size(); ++i)
+        order.push_back(i);
+      std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return kernels::v3_dist(poly2[a], hit_pt) < kernels::v3_dist(poly2[b], hit_pt);
+      });
 
       if (try_push_corner_outward(poly2, pushed, radii, order, hit_pt, *view, allow_unknown)) continue;
 
@@ -990,15 +1005,18 @@ inline bool turnaround_stop_into(const Profile &prof, const Limits &lim, Profile
   auto &sc = traj_scratch();
   auto &strongest = sc.strongest;
   strongest.resize(static_cast<size_t>(N));
-  for (int t = 0; t < N; ++t) strongest[t] = std::max(a - step * t, -peak);
+  for (int t = 0; t < N; ++t)
+    strongest[t] = std::max(a - step * t, -peak);
 
   auto fill_schedule = [&](int n, std::vector<double> &buf) {
     buf.resize(static_cast<size_t>(n + 1));
-    for (int t = 0; t <= n; ++t) buf[t] = std::max(strongest[t], (t - n) * step);
+    for (int t = 0; t <= n; ++t)
+      buf[t] = std::max(strongest[t], (t - n) * step);
   };
   auto loss = [&](const std::vector<double> &acc) -> double {
     double sum = 0.0;
-    for (size_t i = 1; i < acc.size(); ++i) sum += acc[i];
+    for (size_t i = 1; i < acc.size(); ++i)
+      sum += acc[i];
     return -DT * (sum + 0.5 * a);
   };
 
@@ -1025,10 +1043,12 @@ inline bool turnaround_stop_into(const Profile &prof, const Limits &lim, Profile
   out.a.resize(sc.lg_acc.size());
   out.v.resize(sc.lg_acc.size());
   out.s.resize(sc.lg_acc.size());
-  for (size_t i = 0; i < sc.lg_acc.size(); ++i) out.a[i] = sc.sh_acc[i] + weight * (sc.lg_acc[i] - sc.sh_acc[i]);
+  for (size_t i = 0; i < sc.lg_acc.size(); ++i)
+    out.a[i] = sc.sh_acc[i] + weight * (sc.lg_acc[i] - sc.sh_acc[i]);
   out.v[0] = v;
   out.s[0] = 0.0;
-  for (size_t i = 0; i + 1 < sc.lg_acc.size(); ++i) out.v[i + 1] = out.v[i] + (out.a[i + 1] + out.a[i]) * (DT * 0.5);
+  for (size_t i = 0; i + 1 < sc.lg_acc.size(); ++i)
+    out.v[i + 1] = out.v[i] + (out.a[i + 1] + out.a[i]) * (DT * 0.5);
   out.v.back() = 0.0;
   for (size_t i = 0; i + 1 < sc.lg_acc.size(); ++i) {
     if (out.v[i] < 0.0) return false;

@@ -173,11 +173,13 @@ std::string strip_comments(const std::string &src, bool is_hash) {
   while (i < n) {
     char c = src[i];
     if (is_hash && c == '#') {
-      while (i < n && src[i] != '\n') ++i;
+      while (i < n && src[i] != '\n')
+        ++i;
       continue;
     }
     if (!is_hash && c == '/' && i + 1 < n && src[i + 1] == '/') {
-      while (i < n && src[i] != '\n') ++i;
+      while (i < n && src[i] != '\n')
+        ++i;
       continue;
     }
     if (!is_hash && c == '/' && i + 1 < n && src[i + 1] == '*') {
@@ -256,8 +258,7 @@ ElfMetrics inspect_elf64(const fs::path &path) {
     m.error = "not ELF64: " + path.string();
     return m;
   }
-  if (eh->e_shoff == 0 || eh->e_shnum == 0 || eh->e_shentsize < sizeof(Elf64_Shdr) ||
-      eh->e_shoff > raw.size() ||
+  if (eh->e_shoff == 0 || eh->e_shnum == 0 || eh->e_shentsize < sizeof(Elf64_Shdr) || eh->e_shoff > raw.size() ||
       static_cast<uint64_t>(eh->e_shnum) * eh->e_shentsize > raw.size() - eh->e_shoff ||
       eh->e_shstrndx >= eh->e_shnum) {
     m.error = "invalid section headers";
@@ -415,10 +416,12 @@ int run_cmd_argv(const std::vector<std::string> &argv, const fs::path &log_out =
       ::dup2(fd, STDERR_FILENO);
       ::close(fd);
     }
-    for (const auto &[k, v] : extra_env) ::setenv(k.c_str(), v.c_str(), 1);
+    for (const auto &[k, v] : extra_env)
+      ::setenv(k.c_str(), v.c_str(), 1);
     std::vector<char *> cargv;
     cargv.reserve(argv.size() + 1);
-    for (const auto &a : argv) cargv.push_back(const_cast<char *>(a.c_str()));
+    for (const auto &a : argv)
+      cargv.push_back(const_cast<char *>(a.c_str()));
     cargv.push_back(nullptr);
     ::execvp(cargv[0], cargv.data());
     ::_exit(127);
@@ -701,7 +704,8 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
       uint64_t *words = reinterpret_cast<uint64_t *>(buf.data() + 8);
       size_t nw = aligned_body / 8;
       uint64_t base = (static_cast<uint64_t>(seq) << 32) ^ 0xA5A55A5A13572468ULL;
-      for (size_t k = 0; k < nw; ++k) words[k] = base ^ (static_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ULL);
+      for (size_t k = 0; k < nw; ++k)
+        words[k] = base ^ (static_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ULL);
     };
     auto verify_pattern = [](const uint8_t *data, size_t len, uint32_t &seq_out) -> bool {
       if (len < 16 || ((len - 8) & 7u) != 0) return false;
@@ -768,7 +772,8 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
           }
           rdr.detach();
         });
-        for (int w = 0; w < 200 && writer.active_reader_count() < 1; ++w) ::usleep(2000);
+        for (int w = 0; w < 200 && writer.active_reader_count() < 1; ++w)
+          ::usleep(2000);
         std::vector<uint8_t> payload;
         payload.reserve(1300000);
         for (uint32_t seq = 1; seq <= kLosslessMsgs; ++seq) {
@@ -829,7 +834,8 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
           ls_lapped.store(rdr.lapped_count(), std::memory_order_release);
           rdr.detach();
         });
-        for (int w = 0; w < 200 && writer.active_reader_count() < 1; ++w) ::usleep(2000);
+        for (int w = 0; w < 200 && writer.active_reader_count() < 1; ++w)
+          ::usleep(2000);
         std::vector<uint8_t> payload;
         payload.reserve(1300000);
         for (uint32_t seq = 1; seq <= kLossyMsgs; ++seq) {
@@ -1055,10 +1061,10 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
       int r4 = c_ok ? conn.recv_msg(m4, 2000) : 0;  // must hit EOF (-1)
       conn.close_sock();
 
-      bool parse_ok = (r1 == 1 && m1.msgid == 0 && m1.u.hb.custom_mode == 4 && r2 == 1 && m2.msgid == 32 &&
-                       std::abs(m2.u.local_pos.x - 1.25f) < 1e-5f && r3 == 1 && m3.msgid == 30 &&
-                       std::abs(m3.u.att.yaw - 0.75f) < 1e-5f && m3.u.att.yawspeed == 0.0f && bulk_ok == 600 &&
-                       r4 == -1);
+      bool parse_ok =
+          (r1 == 1 && m1.msgid == 0 && m1.u.hb.custom_mode == 4 && r2 == 1 && m2.msgid == 32 &&
+           std::abs(m2.u.local_pos.x - 1.25f) < 1e-5f && r3 == 1 && m3.msgid == 30 &&
+           std::abs(m3.u.att.yaw - 0.75f) < 1e-5f && m3.u.att.yawspeed == 0.0f && bulk_ok == 600 && r4 == -1);
 
       // Verify MavlinkPilot::wait() wakes quickly on EOF instead of hanging 90s
       mav::MavlinkPilot pilot("tcp:127.0.0.1:" + std::to_string(port), {}, {});
@@ -1135,9 +1141,8 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     bool val_ok = cmd_throws("{}") && cmd_throws("[1,2]") && cmd_throws("{\"cmd\":\"goto\"}") &&
                   cmd_throws("{\"cmd\":\"goto\",\"x\":\"nan\",\"y\":1}") &&
                   cmd_throws("{\"cmd\":\"goto\",\"x\":1,\"y\":2,\"z\":\"bad\"}") &&
-                  cmd_throws("{\"cmd\":\"explore\",\"x0\":0,\"x1\":1}") &&
-                  cmd_throws("{\"cmd\":\"bogus\"}") && cmd_ok("{\"cmd\":\"hold\"}") &&
-                  cmd_ok("{\"cmd\":\"goto\",\"x\":1.5,\"y\":-2.0}") &&
+                  cmd_throws("{\"cmd\":\"explore\",\"x0\":0,\"x1\":1}") && cmd_throws("{\"cmd\":\"bogus\"}") &&
+                  cmd_ok("{\"cmd\":\"hold\"}") && cmd_ok("{\"cmd\":\"goto\",\"x\":1.5,\"y\":-2.0}") &&
                   cmd_ok("{\"cmd\":\"goto\",\"x\":1.5,\"y\":-2.0,\"z\":2.2}") &&
                   cmd_ok("{\"cmd\":\"explore\",\"x0\":0,\"y0\":-5,\"x1\":10,\"y1\":5}");
 
@@ -1190,7 +1195,8 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
         ::usleep(10000);  // let server start sending 1.23 MB frame to slow_fd (which never reads!)
         double t0 = now_us();
         const char *cmd_req =
-            "POST /api/command HTTP/1.1\r\nHost: x\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"cmd\":\"hold\"}";
+            "POST /api/command HTTP/1.1\r\nHost: x\r\nContent-Length: 14\r\nConnection: "
+            "close\r\n\r\n{\"cmd\":\"hold\"}";
         ign = ::send(fast_fd, cmd_req, std::strlen(cmd_req), MSG_NOSIGNAL);
         (void)ign;
         std::string resp;
@@ -1201,8 +1207,8 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
           resp.append(buf, static_cast<size_t>(n));
         }
         double cmd_ms = (now_us() - t0) * 1e-3;
-        nonblock_ok = (resp.find("200 OK") != std::string::npos && resp.find("hold") != std::string::npos &&
-                       cmd_ms < 500.0);
+        nonblock_ok =
+            (resp.find("200 OK") != std::string::npos && resp.find("hold") != std::string::npos && cmd_ms < 500.0);
       }
       if (slow_fd >= 0) ::close(slow_fd);
       if (fast_fd >= 0) ::close(fast_fd);
@@ -1215,7 +1221,7 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
   {
     // 5 points; index 0 is closest to query (5,0,0) among far points (> 2.0m so fallback scan triggers!)
     double pts[5 * 3] = {
-        2.5, 0.0, 0.0,   // idx 0 (dist 2.5m - closest!)
+        2.5,  0.0, 0.0,  // idx 0 (dist 2.5m - closest!)
         10.0, 0.0, 0.0,  // idx 1
         12.0, 0.0, 0.0,  // idx 2
         14.0, 0.0, 0.0,  // idx 3
@@ -1225,11 +1231,13 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     tree.build_index(pts, 5);
     int out_idx[4] = {-1, -1, -1, -1};
     tree.query_knn(5.0, 0.0, 0.0, 4, out_idx);
-    // CSR-ordered tree: verify the 4 returned indices are distinct, in-bounds, and ordered by distance (2.5, 10, 12, 14).
+    // CSR-ordered tree: verify the 4 returned indices are distinct, in-bounds, and ordered by distance (2.5, 10, 12,
+    // 14).
     const double expected_x[4] = {2.5, 10.0, 12.0, 14.0};
     bool knn_ok = true;
     for (int i = 0; i < 4; ++i) {
-      if (out_idx[i] < 0 || out_idx[i] >= 5 || std::abs(tree.pts[out_idx[i] * 3] - expected_x[i]) > 1e-9) knn_ok = false;
+      if (out_idx[i] < 0 || out_idx[i] >= 5 || std::abs(tree.pts[out_idx[i] * 3] - expected_x[i]) > 1e-9)
+        knn_ok = false;
       for (int j = 0; j < i; ++j)
         if (out_idx[i] == out_idx[j]) knn_ok = false;
     }
@@ -1241,8 +1249,8 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     int32_t offs[10] = {0, 0, 1, 0, -1, 0, 0, 1, 0, -1};
     std::vector<uint8_t> inf(grid.size(), 0);
     kernels::occ_inflate(grid.data(), inf.data(), nx, ny, nz, 2, offs, 5);
-    bool nz70_ok = (inf[(2 * ny + 2) * nz + 66] == 1 && inf[(3 * ny + 2) * nz + 68] == 1 &&
-                    inf[(2 * ny + 2) * nz + 63] == 0);
+    bool nz70_ok =
+        (inf[(2 * ny + 2) * nz + 66] == 1 && inf[(3 * ny + 2) * nz + 68] == 1 && inf[(2 * ny + 2) * nz + 63] == 0);
 
     // occ_inflate with nz = 14, rz = 64 must have zero shift UB and inflate full column
     std::vector<float> grid14(static_cast<size_t>(nx) * ny * 14, -1.0f);
@@ -1309,7 +1317,8 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
         if (std::abs(bx) > 14.0) continue;
         for (int iy = -4; iy <= 4; ++iy) {
           if (std::abs(iy) <= 1) continue;
-          for (int iz = 1; iz <= 5; ++iz) scan.insert(scan.end(), {bx, iy * 1.0, iz * 0.5 - 1.5});
+          for (int iz = 1; iz <= 5; ++iz)
+            scan.insert(scan.end(), {bx, iy * 1.0, iz * 0.5 - 1.5});
         }
       }
       if (!lio.on_lidar(1.0 + step * 0.5, scan.data(), static_cast<int>(scan.size() / 3), kernels::mat3_eye()))
@@ -1330,7 +1339,8 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     meta.lidar_q[3] = 1.0;
     ironlark::ShmWriter writer(shm_name, meta);
     shm::NativeShmSub sub(shm_name, false);
-    for (int w = 0; w < 200 && writer.active_reader_count() < 1; ++w) ::usleep(1000);
+    for (int w = 0; w < 200 && writer.active_reader_count() < 1; ++w)
+      ::usleep(1000);
     bool attached = (writer.active_reader_count() >= 1);
     std::atomic<bool> done{false};
     std::thread notifier([&] {
@@ -1344,7 +1354,8 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     double imu_vals[10] = {0, 0, 0, 1, 0, 0, 0, 0, 0, 9.81};
     bool wrote_ok = true;
     for (int i = 1; i <= 10; ++i)
-      wrote_ok &= writer.write_frame(ironlark::KIND_IMU, static_cast<int64_t>(i) * 4000000LL, imu_vals, sizeof(imu_vals));
+      wrote_ok &=
+          writer.write_frame(ironlark::KIND_IMU, static_cast<int64_t>(i) * 4000000LL, imu_vals, sizeof(imu_vals));
     writer.finish_and_wait(1, 1000);
     ::usleep(10000);
     sub.stop_consumers();
@@ -1406,7 +1417,8 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
           ::execl(ilbag_bin.c_str(), ilbag_bin.c_str(), "record", shm_rec.c_str(), bag_dir.c_str(), nullptr);
           ::_exit(127);
         }
-        for (int i = 0; i < 400 && w.active_reader_count() < 1; ++i) ::usleep(5000);
+        for (int i = 0; i < 400 && w.active_reader_count() < 1; ++i)
+          ::usleep(5000);
         uint64_t dummy = 42;
         w.write_frame(ironlark::KIND_CLOCK, 4000000LL, &dummy, sizeof(dummy));
         w.finish_and_wait(1, 5000);
@@ -1833,8 +1845,8 @@ void check_monotone_obj(const json::Value &base, const json::Value &head, const 
 }
 
 static constexpr const char *kBannedAutonomyTokens[] = {
-    "ground_truth", "world-obstacles", "sim-meta", "imu_get_quaternion", "InertialUnit",
-    "KIND_TRUTH",   "KIND_CLOCK",      "SIM_GPS",  "5762",
+    "ground_truth", "world-obstacles", "sim-meta", "imu_get_quaternion", "InertialUnit", "KIND_TRUTH",
+    "KIND_CLOCK",   "SIM_GPS",         "5762",
 };
 
 void check_autonomy_firewall_text(const std::string &rel, const std::string &stripped_txt,
@@ -1853,9 +1865,11 @@ int run_verify_checks() {
   // 1. Monotone ratchet must catch loosened ceiling, lowered floor, AND numeric->string type downgrade
   {
     json::Value base = json::parse(
-        "{\"elf\":{\"tools/ilbag\":{\"file_bytes\":100}},\"flights\":{\"m\":{\"min_clearance_m_min\":1.5,\"airborne_s_max\":90}}}");
+        "{\"elf\":{\"tools/"
+        "ilbag\":{\"file_bytes\":100}},\"flights\":{\"m\":{\"min_clearance_m_min\":1.5,\"airborne_s_max\":90}}}");
     json::Value bad = json::parse(
-        "{\"elf\":{\"tools/ilbag\":{\"file_bytes\":101}},\"flights\":{\"m\":{\"min_clearance_m_min\":1.4,\"airborne_s_max\":\"off\"}}}");
+        "{\"elf\":{\"tools/"
+        "ilbag\":{\"file_bytes\":101}},\"flights\":{\"m\":{\"min_clearance_m_min\":1.4,\"airborne_s_max\":\"off\"}}}");
     int checked = 0;
     std::vector<std::string> viol;
     check_monotone_obj(base, bad, "", checked, viol);
@@ -2148,12 +2162,10 @@ int main(int argc, char **argv) {
                        static_cast<int64_t>(std::llround(b.at("file_bytes").as_num() * sz_mul)));
       tc.check_max_i64(rel + " text_bytes", m.text_bytes,
                        static_cast<int64_t>(std::llround(b.at("text_bytes").as_num() * sz_mul)));
-      tc.check_max_i64(
-          rel + " eh_frame_bytes", m.eh_frame_bytes,
-          static_cast<int64_t>(std::llround(b.at("eh_frame_bytes").as_num() * sz_mul)) + small_pad);
-      tc.check_max_i64(
-          rel + " rela_dyn_bytes", m.rela_dyn_bytes,
-          static_cast<int64_t>(std::llround(b.at("rela_dyn_bytes").as_num() * sz_mul)) + small_pad);
+      tc.check_max_i64(rel + " eh_frame_bytes", m.eh_frame_bytes,
+                       static_cast<int64_t>(std::llround(b.at("eh_frame_bytes").as_num() * sz_mul)) + small_pad);
+      tc.check_max_i64(rel + " rela_dyn_bytes", m.rela_dyn_bytes,
+                       static_cast<int64_t>(std::llround(b.at("rela_dyn_bytes").as_num() * sz_mul)) + small_pad);
       tc.check_max_i64(rel + " exported_dynsyms", m.exported_dynsyms, b.at("exported_dynsyms").as_i64());
       tc.check_max_i64(rel + " dt_needed_count", static_cast<int64_t>(m.dt_needed.size()),
                        b.at("dt_needed_count").as_i64());
@@ -2482,10 +2494,9 @@ int main(int argc, char **argv) {
     cand["elf"] = json::Value(std::move(elf_j));
 
     const std::pair<const char *, const KernelSample *> kBenchItems[] = {
-        {"occ_update", &bm.occ_update},       {"occ_inflate", &bm.occ_inflate},
-        {"map_clear2d", &bm.map_clear2d},     {"occ_slice2d", &bm.occ_slice2d},
-        {"occ_frontiers", &bm.occ_frontiers}, {"astar_shortcut", &bm.astar_shortcut},
-        {"lio_icp", &bm.lio_icp},             {"traj_build", &bm.traj_build},
+        {"occ_update", &bm.occ_update},   {"occ_inflate", &bm.occ_inflate},     {"map_clear2d", &bm.map_clear2d},
+        {"occ_slice2d", &bm.occ_slice2d}, {"occ_frontiers", &bm.occ_frontiers}, {"astar_shortcut", &bm.astar_shortcut},
+        {"lio_icp", &bm.lio_icp},         {"traj_build", &bm.traj_build},
     };
     json::Object bj, aj;
     for (const auto &[name, ks] : kBenchItems) {

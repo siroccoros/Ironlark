@@ -125,7 +125,7 @@ struct alignas(4096) ShmHeader {
   // Cache line 2: backpressure wakeup futex (readers -> writer) + LiDAR scan-done futex (autonomy -> observer)
   alignas(64) std::atomic<uint32_t> space_seq;
   std::atomic<uint32_t> writer_waiting;
-  std::atomic<int64_t> lidar_done_ms;     // last completed LiDAR scan timestamp (ms), -1 until first scan
+  std::atomic<int64_t> lidar_done_ms;  // last completed LiDAR scan timestamp (ms), -1 until first scan
   std::atomic<uint32_t> lidar_done_seq;
   std::atomic<uint32_t> lidar_done_waiters;
   uint32_t pad2_[10];
@@ -165,7 +165,8 @@ inline void ring_write_bytes(uint8_t *ring, uint64_t pos, const void *src, size_
       std::memcpy(&v, in + i, 8);
       std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(dst + i)).store(v, std::memory_order_relaxed);
     }
-    for (; i < len; ++i) std::atomic_ref<uint8_t>(dst[i]).store(in[i], std::memory_order_relaxed);
+    for (; i < len; ++i)
+      std::atomic_ref<uint8_t>(dst[i]).store(in[i], std::memory_order_relaxed);
   };
   copy_atomic_w(ring + off, s, first);
   if (first < n) copy_atomic_w(ring, s + first, n - first);
@@ -193,7 +194,8 @@ inline void ring_read_bytes(const uint8_t *ring, uint64_t pos, void *dst, size_t
       uint64_t v = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(in + i)).load(std::memory_order_relaxed);
       std::memcpy(out + i, &v, 8);
     }
-    for (; i < len; ++i) out[i] = std::atomic_ref<uint8_t>(in[i]).load(std::memory_order_relaxed);
+    for (; i < len; ++i)
+      out[i] = std::atomic_ref<uint8_t>(in[i]).load(std::memory_order_relaxed);
   };
   uint8_t *mring = const_cast<uint8_t *>(ring);
   copy_atomic_r(d, mring + off, first);
@@ -213,8 +215,7 @@ inline std::string normalize_shm_name(const std::string &name) {
 
 class ShmWriter {
 public:
-  ShmWriter(const std::string &name, const ShmStaticMeta &meta)
-      : name_(normalize_shm_name(name)) {
+  ShmWriter(const std::string &name, const ShmStaticMeta &meta) : name_(normalize_shm_name(name)) {
     ::shm_unlink(name_.c_str());
     int fd = ::shm_open(name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0) {

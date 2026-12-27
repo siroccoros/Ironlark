@@ -116,14 +116,16 @@ void LioTree::build_index(const double *in_pts, int count) {
   n = count;
   // Guarantee load factor <= 0.25 for strict O(1) probing regardless of submap size.
   size_t need = 8192;
-  while (need < static_cast<size_t>(count) * 4) need <<= 1;
+  while (need < static_cast<size_t>(count) * 4)
+    need <<= 1;
   if (table.size() < need) {
     table.assign(need, {0, 0, 0, 0});
     hash_mask = static_cast<uint32_t>(need - 1);
     hash_shift = 64u - static_cast<uint32_t>(__builtin_ctzll(need));
     gen = 1;
   } else if (++gen == 0) {
-    for (auto &b : table) b.gen = 0;
+    for (auto &b : table)
+      b.gen = 0;
     gen = 1;
   }
   pt_slot.resize(static_cast<size_t>(count));
@@ -381,8 +383,7 @@ void LioTree::compute_normals() {
 inline bool cell_clear(const float *grid, const uint8_t *inflated, int nx, int ny, int nz, int ix, int iy, int iz,
                        int allow_unknown) {
   if (static_cast<unsigned>(ix) >= static_cast<unsigned>(nx) ||
-      static_cast<unsigned>(iy) >= static_cast<unsigned>(ny) ||
-      static_cast<unsigned>(iz) >= static_cast<unsigned>(nz))
+      static_cast<unsigned>(iy) >= static_cast<unsigned>(ny) || static_cast<unsigned>(iz) >= static_cast<unsigned>(nz))
     return false;
   int idx = (ix * ny + iy) * nz + iz;
   if (inflated[idx]) return false;
@@ -557,8 +558,8 @@ inline void dt_1d_f(const float *f, float *out, int n, int *v, float *z) {
 // ============================================================================
 
 void occ_update_body(float *grid, int nx, int ny, int nz, const double origin[3], double res,
-                            const double sensor_pos[3], const double R[9], const double p_nav[3],
-                            const double *pts_body, int n_pts, int pt_stride, double max_ray, int ray_stride) {
+                     const double sensor_pos[3], const double R[9], const double p_nav[3], const double *pts_body,
+                     int n_pts, int pt_stride, double max_ray, int ray_stride) {
   if (n_pts <= 0) return;
   const size_t total = static_cast<size_t>(nx) * ny * nz;
   const int ps = std::max(1, pt_stride);
@@ -683,8 +684,7 @@ void occ_update_body(float *grid, int nx, int ny, int nz, const double origin[3]
   const int cx = static_cast<int>(std::floor((sx - ox) * inv_res));
   const int cy = static_cast<int>(std::floor((sy - oy) * inv_res));
   const int cz = static_cast<int>(std::floor((sz - oz) * inv_res));
-  if (static_cast<unsigned>(cx) < static_cast<unsigned>(nx) &&
-      static_cast<unsigned>(cy) < static_cast<unsigned>(ny) &&
+  if (static_cast<unsigned>(cx) < static_cast<unsigned>(nx) && static_cast<unsigned>(cy) < static_cast<unsigned>(ny) &&
       static_cast<unsigned>(cz) < static_cast<unsigned>(nz)) {
     grid[(cx * ny + cy) * nz + cz] = -2.0f;
   }
@@ -711,7 +711,8 @@ void occ_inflate(const float *grid, uint8_t *out, int nx, int ny, int nz, int rz
                 static_cast<unsigned>(ty) >= static_cast<unsigned>(ny))
               continue;
             uint8_t *dst = out + (static_cast<size_t>(tx) * ny + ty) * nz;
-            for (int tz = z_lo; tz <= z_hi; ++tz) dst[tz] = 1;
+            for (int tz = z_lo; tz <= z_hi; ++tz)
+              dst[tz] = 1;
           }
         }
       }
@@ -822,8 +823,8 @@ void occ_slice_2d(const float *grid, int nx, int ny, int nz, int z0, int z1, int
 }
 
 int occ_frontiers(const float *grid, const uint8_t *inflated, int nx, int ny, int nz, const double origin[3],
-                         double res, const int lo[3], const int hi[3], const double cur[3], const double *visited,
-                         int n_visited, double min_sep, int top_k, double *out_pts) {
+                  double res, const int lo[3], const int hi[3], const double cur[3], const double *visited,
+                  int n_visited, double min_sep, int top_k, double *out_pts) {
   if (hi[0] < lo[0] || hi[1] < lo[1] || hi[2] < lo[2]) return 0;
   const int ox = std::max(0, lo[0] - 2);
   const int oy = std::max(0, lo[1] - 2);
@@ -989,15 +990,13 @@ void map_clear2d(const float *grid, int nx, int ny, int nz, int z0, int z1, doub
   }
 }
 
-int planner_line_is_clear(const float *grid, const uint8_t *inflated, int nx, int ny, int nz,
-                                 const double origin[3], double res, const double a[3], const double b[3],
-                                 int allow_unknown) {
+int planner_line_is_clear(const float *grid, const uint8_t *inflated, int nx, int ny, int nz, const double origin[3],
+                          double res, const double a[3], const double b[3], int allow_unknown) {
   return line_is_clear_impl(grid, inflated, nx, ny, nz, origin, res, a, b, allow_unknown) ? 1 : 0;
 }
 
 int planner_shortcut(const float *grid, const uint8_t *inflated, int nx, int ny, int nz, const double origin[3],
-                            double res, const double *waypoints, int n_wp, int allow_unknown, double *out_pts,
-                            int max_out) {
+                     double res, const double *waypoints, int n_wp, int allow_unknown, double *out_pts, int max_out) {
   if (n_wp <= 0) return 0;
   if (n_wp <= 2) {
     int c = std::min(n_wp, max_out);
@@ -1080,8 +1079,8 @@ int planner_shortcut(const float *grid, const uint8_t *inflated, int nx, int ny,
 }
 
 int planner_astar(const float *grid, const uint8_t *inflated, int nx, int ny, int nz, const double origin[3],
-                         double res, const double start[3], const double goal[3], double z_lo, double z_hi,
-                         int allow_unknown, double unknown_penalty, int max_expansions, double *out_pts, int max_out) {
+                  double res, const double start[3], const double goal[3], double z_lo, double z_hi, int allow_unknown,
+                  double unknown_penalty, int max_expansions, double *out_pts, int max_out) {
   const double inv_res = 1.0 / res;
   const int z_min = std::max(1, static_cast<int>(std::floor((z_lo - origin[2]) * inv_res)));
   const int z_max =
@@ -1234,7 +1233,7 @@ int planner_astar(const float *grid, const uint8_t *inflated, int nx, int ny, in
 }
 
 int lio_voxel_downsample(const double *pts, int n_pts, double min_range, double max_range, double voxel_size,
-                                const double R_prior[9], double pz, int max_scan_pts, double *out_pts) {
+                         const double R_prior[9], double pz, int max_scan_pts, double *out_pts) {
   if (n_pts <= 0) return 0;
   const double min_r2 = min_range * min_range;
   const double max_r2 = max_range * max_range;
@@ -1324,9 +1323,9 @@ int lio_voxel_downsample(const double *pts, int n_pts, double min_range, double 
   return out_n;
 }
 
-void lio_icp_solve(const LioTree &tree, const double *scan, int n_scan, double p_io[3], double R_io[9],
-                          double max_corr, double huber_delta, int max_iters, int *out_inliers, double *out_rmse,
-                          double *out_min_eig, double *out_xy_min_eig) {
+void lio_icp_solve(const LioTree &tree, const double *scan, int n_scan, double p_io[3], double R_io[9], double max_corr,
+                   double huber_delta, int max_iters, int *out_inliers, double *out_rmse, double *out_min_eig,
+                   double *out_xy_min_eig) {
   int inliers = 0;
   double rmse = 0.0, min_eig = 0.0, xy_min_eig = 0.0;
   // Body-frame gravity direction from IMU prior (row 2 of R_prior); anchors roll/pitch while leaving yaw free.
@@ -1453,7 +1452,8 @@ void lio_icp_solve(const LioTree &tree, const double *scan, int n_scan, double p
     for (int a = 0; a < 6; ++a)
       H[a][a] += diag_reg[a];
 
-    // Gravity-alignment MAP prior on world roll & pitch (scaled to Hessian; prevents submap pitch-ramp Z drift, leaves yaw free).
+    // Gravity-alignment MAP prior on world roll & pitch (scaled to Hessian; prevents submap pitch-ramp Z drift, leaves
+    // yaw free).
     const double ux = R_io[0] * g_body[0] + R_io[1] * g_body[1] + R_io[2] * g_body[2];
     const double uy = R_io[3] * g_body[0] + R_io[4] * g_body[1] + R_io[5] * g_body[2];
     const double w_rp = std::max(10000.0, 4.0 * (H[0][0] + H[1][1]));
@@ -1487,9 +1487,9 @@ void lio_icp_solve(const LioTree &tree, const double *scan, int n_scan, double p
   *out_xy_min_eig = xy_min_eig;
 }
 
-int traj_speed_profile(const double *s_grid, const double *v_lim, const double *kappa, int n_grid, double v0,
-                              double a0, double a_acc, double a_brake, double jerk, double dt, double ds_nom,
-                              double *out_s, double *out_v, double *out_a, int max_steps) {
+int traj_speed_profile(const double *s_grid, const double *v_lim, const double *kappa, int n_grid, double v0, double a0,
+                       double a_acc, double a_brake, double jerk, double dt, double ds_nom, double *out_s,
+                       double *out_v, double *out_a, int max_steps) {
   if (n_grid <= 0) return 0;
   const double s_end = s_grid[n_grid - 1];
   if (s_end < 1e-4) {
@@ -1573,8 +1573,8 @@ int traj_speed_profile(const double *s_grid, const double *v_lim, const double *
   return count;
 }
 
-int traj_yaw_profile(const double *heading, int n_heading, double yaw0, double rate0, double yaw_rate,
-                            double yaw_acc, double dt, double *out_y, double *out_w, int max_steps) {
+int traj_yaw_profile(const double *heading, int n_heading, double yaw0, double rate0, double yaw_rate, double yaw_acc,
+                     double dt, double *out_y, double *out_w, int max_steps) {
   const double ky = yaw_acc / std::max(yaw_rate, 1e-6);
   const double tol_a = 0.3 * kPi / 180.0;
   const double tol_w = 0.5 * kPi / 180.0;
@@ -1601,8 +1601,8 @@ int traj_yaw_profile(const double *heading, int n_heading, double yaw0, double r
   return k + 1;
 }
 
-int traj_first_collision(const float *grid, const uint8_t *inflated, int nx, int ny, int nz,
-                                const double origin[3], double res, const double *pts, int n_pts, int allow_unknown) {
+int traj_first_collision(const float *grid, const uint8_t *inflated, int nx, int ny, int nz, const double origin[3],
+                         double res, const double *pts, int n_pts, int allow_unknown) {
   if (n_pts <= 0) return -1;
   const double inv_res = 1.0 / res;
   auto is_bad = [&](int i) -> bool {
