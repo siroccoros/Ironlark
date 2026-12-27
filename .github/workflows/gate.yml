@@ -61,7 +61,11 @@ jobs:
         run: ./tools/ironlark-gate --verify-checks
 
       - name: Run ASan + UBSan + TSan unit & concurrency fuzzer gate
-        run: ./build.sh --sanitizers
+        run: |
+          if ! ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.asan-x86_64.a >/dev/null 2>&1; then
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends libclang-rt-18-dev >/dev/null
+          fi
+          ./build.sh --sanitizers
 
       - name: Run world generator & mission evaluator checks
         run: python3 -m unittest tests/test_checks.py

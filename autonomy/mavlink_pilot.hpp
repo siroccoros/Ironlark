@@ -396,12 +396,6 @@ struct MavMsg {
     }
     s += "}\n";
   }
-
-  std::string to_json_line() const {
-    std::string s;
-    append_json_line(s);
-    return s;
-  }
 };
 
 class MavTcpConn {
@@ -660,68 +654,51 @@ private:
     };
     while (pos < n) {
       uint8_t stx = buf_[pos];
-      if (stx == 0xFE) {
-        if (n - pos < 8) break;
-        uint8_t plen = buf_[pos + 1];
-        size_t total = 8 + plen;
-        if (n - pos < total) break;
-        uint8_t src_sys = buf_[pos + 3], src_comp = buf_[pos + 4], msgid = buf_[pos + 5];
-        uint16_t wire_crc = static_cast<uint16_t>(buf_[pos + 6 + plen] | (buf_[pos + 7 + plen] << 8));
-        int ce = crc_extra_for(msgid);
-        if (ce >= 0) {
-          if (crc16_x25(&buf_[pos + 1], 5 + plen, static_cast<uint8_t>(ce)) != wire_crc) {
-            ++pos;
-            continue;
-          }
-          bool ok = decode_known(msgid, src_sys, src_comp, &buf_[pos + 6], plen, out);
-          pos += total;
-          if (ok) {
-            advance_head(pos);
-            return true;
-          }
-        } else {
-          if (pos + total < n && buf_[pos + total] != 0xFE && buf_[pos + total] != 0xFD) {
-            ++pos;
-            continue;
-          }
-          pos += total;
-        }
-      } else if (stx == 0xFD) {
-        if (n - pos < 12) break;
-        uint8_t plen = buf_[pos + 1];
-        uint8_t incompat = buf_[pos + 2];
+      if (stx != 0xFE && stx != 0xFD) {
+        ++pos;
+        continue;
+      }
+      const bool v2 = (stx == 0xFD);
+      const size_t min_len = v2 ? 12 : 8;
+      if (n - pos < min_len) break;
+      const uint8_t plen = buf_[pos + 1];
+      size_t sig_len = 0;
+      if (v2) {
+        const uint8_t incompat = buf_[pos + 2];
         if ((incompat & ~0x01u) != 0) {
           ++pos;
           continue;
         }
-        size_t sig_len = (incompat & 0x01) ? 13 : 0;
-        size_t total = 12 + plen + sig_len;
-        if (n - pos < total) break;
-        uint8_t src_sys = buf_[pos + 5], src_comp = buf_[pos + 6];
-        uint32_t msgid =
-            buf_[pos + 7] | (static_cast<uint32_t>(buf_[pos + 8]) << 8) | (static_cast<uint32_t>(buf_[pos + 9]) << 16);
-        uint16_t wire_crc = static_cast<uint16_t>(buf_[pos + 10 + plen] | (buf_[pos + 11 + plen] << 8));
-        int ce = crc_extra_for(msgid);
-        if (ce >= 0) {
-          if (crc16_x25(&buf_[pos + 1], 9 + plen, static_cast<uint8_t>(ce)) != wire_crc) {
-            ++pos;
-            continue;
-          }
-          bool ok = decode_known(msgid, src_sys, src_comp, &buf_[pos + 10], plen, out);
-          pos += total;
-          if (ok) {
-            advance_head(pos);
-            return true;
-          }
-        } else {
-          if (pos + total < n && buf_[pos + total] != 0xFE && buf_[pos + total] != 0xFD) {
-            ++pos;
-            continue;
-          }
-          pos += total;
+        sig_len = (incompat & 0x01) ? 13 : 0;
+      }
+      const size_t total = min_len + plen + sig_len;
+      if (n - pos < total) break;
+      const uint8_t src_sys = buf_[pos + (v2 ? 5 : 3)];
+      const uint8_t src_comp = buf_[pos + (v2 ? 6 : 4)];
+      const uint32_t msgid =
+          v2 ? (buf_[pos + 7] | (static_cast<uint32_t>(buf_[pos + 8]) << 8) | (static_cast<uint32_t>(buf_[pos + 9]) << 16))
+             : static_cast<uint32_t>(buf_[pos + 5]);
+      const size_t payload_off = v2 ? 10 : 6;
+      const uint16_t wire_crc =
+          static_cast<uint16_t>(buf_[pos + payload_off + plen] | (buf_[pos + payload_off + plen + 1] << 8));
+      const int ce = crc_extra_for(msgid);
+      if (ce >= 0) {
+        if (crc16_x25(&buf_[pos + 1], (payload_off - 1) + plen, static_cast<uint8_t>(ce)) != wire_crc) {
+          ++pos;
+          continue;
+        }
+        bool ok = decode_known(msgid, src_sys, src_comp, &buf_[pos + payload_off], plen, out);
+        pos += total;
+        if (ok) {
+          advance_head(pos);
+          return true;
         }
       } else {
-        ++pos;
+        if (pos + total < n && buf_[pos + total] != 0xFE && buf_[pos + total] != 0xFD) {
+          ++pos;
+          continue;
+        }
+        pos += total;
       }
     }
     advance_head(pos);
@@ -875,14 +852,12 @@ public:
 
     {
       WireReqDataStream req{10, conn_.target_system, conn_.target_component, MAV_DATA_STREAM_ALL, 1};
-      std::lock_guard<std::mutex> lk(send_mu_);
-      conn_.send_v1(66, &req, sizeof(req));
+        conn_.send_v1(66, &req, sizeof(req));
     }
     {
       WireParamRequestRead pr{-1, conn_.target_system, conn_.target_component, {}};
       std::memcpy(pr.param_id, "AHRS_EKF_TYPE", 13);
-      std::lock_guard<std::mutex> lk(send_mu_);
-      conn_.send_v1(20, &pr, sizeof(pr));
+        conn_.send_v1(20, &pr, sizeof(pr));
     }
     MavMsg est = wait(
         "AHRS_EKF_TYPE", [](const MavMsg &m) { return m.msgid == 22 && m.param_id_str() == "AHRS_EKF_TYPE"; }, 45.0);
@@ -970,8 +945,7 @@ public:
     uint64_t since = cursor();
     {
       WireCommandLong cl{p[0], p[1], p[2], p[3], p[4], p[5], p[6], cmd, conn_.target_system, conn_.target_component, 0};
-      std::lock_guard<std::mutex> lk(send_mu_);
-      conn_.send_v1(76, &cl, sizeof(cl));
+        conn_.send_v1(76, &cl, sizeof(cl));
     }
     MavMsg ack = wait(
         "ACK " + std::to_string(cmd), [cmd](const MavMsg &m) { return m.msgid == 77 && m.u.ack.command == cmd; }, 10.0,
@@ -1090,8 +1064,7 @@ public:
                          static_cast<float>(rpy[1]),
                          static_cast<float>(rpy[2])};
     {
-      std::lock_guard<std::mutex> lk(send_mu_);
-      conn_.send_v1(102, &vpe, sizeof(vpe));
+        conn_.send_v1(102, &vpe, sizeof(vpe));
     }
     vision_sent_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -1102,8 +1075,7 @@ public:
       WireCommandLong cl{
           static_cast<float>(source_set), 0, 0, 0, 0, 0, 0, MAV_CMD_SET_EKF_SOURCE_SET, conn_.target_system,
           conn_.target_component,         0};
-      std::lock_guard<std::mutex> lk(send_mu_);
-      conn_.send_v1(76, &cl, sizeof(cl));
+        conn_.send_v1(76, &cl, sizeof(cl));
     }
     ekf_source_.store(source_set, std::memory_order_release);
     {
@@ -1159,7 +1131,6 @@ public:
         conn_.target_component,
         MAV_FRAME_LOCAL_NED,
     };
-    std::lock_guard<std::mutex> lk(send_mu_);
     conn_.send_v1(84, &tgt, sizeof(tgt));
   }
 
@@ -1191,8 +1162,7 @@ private:
     double now = monotonic_sec();
     if (now - last_heartbeat_ >= 1.0) {
       WireHeartbeat hb{0, MAV_TYPE_GCS, MAV_AUTOPILOT_INVALID, 0, 0, 3};
-      std::lock_guard<std::mutex> lk(send_mu_);
-      conn_.send_v1(0, &hb, sizeof(hb));
+        conn_.send_v1(0, &hb, sizeof(hb));
       last_heartbeat_ = now;
     }
   }
@@ -1325,7 +1295,6 @@ private:
   std::atomic<bool> *abort_flag_ = nullptr;
 
   MavTcpConn conn_;
-  std::mutex send_mu_;
   std::mutex log_mu_;
   FILE *log_fp_ = nullptr;
   std::vector<char> log_buf_;

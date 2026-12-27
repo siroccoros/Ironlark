@@ -93,29 +93,61 @@ inline std::string encode_map_slice_json(int nx, int ny, const kernels::Vec3 &or
   return out;
 }
 
-inline const std::string &validate_supervisory_command(const json::Value &cmd) {
+struct SupervisoryCmd {
+  enum Kind : uint8_t { Mission, Goto, Explore, Rth, Land, Hold };
+  Kind kind = Hold;
+  double x = 0.0, y = 0.0, z = 2.2;
+  double x1 = 0.0, y1 = 0.0;
+  bool has_z = false;
+  const char *name() const {
+    static constexpr const char *kNames[] = {"mission", "goto", "explore", "rth", "land", "hold"};
+    return kNames[static_cast<uint8_t>(kind)];
+  }
+};
+
+inline SupervisoryCmd parse_supervisory_command(const json::Value &cmd) {
   if (!cmd.is_obj() || !cmd.has("cmd") || !cmd.at("cmd").is_str()) {
     throw std::runtime_error("Missing cmd field");
   }
   const std::string &kind = cmd.at("cmd").as_str();
-  auto req_finite = [&](const char *k) {
+  auto req_finite = [&](const char *k) -> double {
     if (!cmd.has(k) || !cmd.at(k).is_num() || !std::isfinite(cmd.at(k).as_num())) {
       throw std::runtime_error(std::string("Invalid numeric field: ") + k);
     }
+    return cmd.at(k).as_num();
   };
+  SupervisoryCmd out;
   if (kind == "goto") {
-    req_finite("x");
-    req_finite("y");
-    if (cmd.has("z") && !cmd.at("z").is_null()) req_finite("z");
+    out.kind = SupervisoryCmd::Goto;
+    out.x = req_finite("x");
+    out.y = req_finite("y");
+    if (cmd.has("z") && !cmd.at("z").is_null()) {
+      out.z = req_finite("z");
+      out.has_z = true;
+    }
   } else if (kind == "explore") {
-    req_finite("x0");
-    req_finite("y0");
-    req_finite("x1");
-    req_finite("y1");
-  } else if (kind != "mission" && kind != "hold" && kind != "rth" && kind != "land") {
+    out.kind = SupervisoryCmd::Explore;
+    out.x = req_finite("x0");
+    out.y = req_finite("y0");
+    out.x1 = req_finite("x1");
+    out.y1 = req_finite("y1");
+  } else if (kind == "mission") {
+    out.kind = SupervisoryCmd::Mission;
+  } else if (kind == "hold") {
+    out.kind = SupervisoryCmd::Hold;
+  } else if (kind == "rth") {
+    out.kind = SupervisoryCmd::Rth;
+  } else if (kind == "land") {
+    out.kind = SupervisoryCmd::Land;
+  } else {
     throw std::runtime_error("Unknown supervisory command: " + kind);
   }
-  return kind;
+  return out;
+}
+
+inline const std::string &validate_supervisory_command(const json::Value &cmd) {
+  (void)parse_supervisory_command(cmd);
+  return cmd.at("cmd").as_str();
 }
 
 struct GcsCallbacks {

@@ -216,18 +216,18 @@ public:
   ShmWriter(const std::string &name, const ShmStaticMeta &meta)
       : name_(normalize_shm_name(name)) {
     ::shm_unlink(name_.c_str());
-    fd_ = ::shm_open(name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
-    if (fd_ < 0) {
+    int fd = ::shm_open(name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) {
       throw std::runtime_error("shm_open(" + name_ + ") failed: " + std::strerror(errno));
     }
-    if (::ftruncate(fd_, static_cast<off_t>(kShmTotalBytes)) != 0) {
-      ::close(fd_);
+    if (::ftruncate(fd, static_cast<off_t>(kShmTotalBytes)) != 0) {
+      ::close(fd);
       ::shm_unlink(name_.c_str());
       throw std::runtime_error(std::string("ftruncate shm failed: ") + std::strerror(errno));
     }
-    void *p = ::mmap(nullptr, kShmTotalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+    void *p = ::mmap(nullptr, kShmTotalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ::close(fd);
     if (p == MAP_FAILED) {
-      ::close(fd_);
       ::shm_unlink(name_.c_str());
       throw std::runtime_error(std::string("mmap shm failed: ") + std::strerror(errno));
     }
@@ -382,10 +382,6 @@ public:
       hdr_ = nullptr;
       ring_ = nullptr;
     }
-    if (fd_ >= 0) {
-      ::close(fd_);
-      fd_ = -1;
-    }
     if (!name_.empty()) {
       ::shm_unlink(name_.c_str());
       name_.clear();
@@ -394,7 +390,6 @@ public:
 
 private:
   std::string name_;
-  int fd_ = -1;
   uint8_t *base_ = nullptr;
   ShmHeader *hdr_ = nullptr;
   uint8_t *ring_ = nullptr;
@@ -573,10 +568,6 @@ public:
       hdr_ = nullptr;
       ring_ = nullptr;
     }
-    if (fd_ >= 0) {
-      ::close(fd_);
-      fd_ = -1;
-    }
   }
 
 private:
@@ -587,7 +578,6 @@ private:
   }
 
   std::string name_;
-  int fd_ = -1;
   uint8_t *base_ = nullptr;
   ShmHeader *hdr_ = nullptr;
   uint8_t *ring_ = nullptr;

@@ -30,31 +30,31 @@ loader.exec_module(launcher)
 
 
 def bag(**extra):
-    topics = {topic: [f"{topic}-{i}".encode() for i in range(2)] for topic in check_replay.TOPICS}
-    topics.update(extra)
-    return topics
+    streams = {stream: [f"{stream}-{i}".encode() for i in range(2)] for stream in check_replay.STREAMS}
+    streams.update(extra)
+    return streams
 
 
 class Replay(unittest.TestCase):
     def test_identical_bags_pass(self):
         self.assertTrue(check_replay.compare(bag(), bag())["passed"])
 
-    def test_a_topic_missing_from_both_bags_fails(self):
+    def test_a_stream_missing_from_both_bags_fails(self):
         original, replayed = bag(), bag()
-        del original["/lidar/points"], replayed["/lidar/points"]
+        del original["lidar"], replayed["lidar"]
         report = check_replay.compare(original, replayed)
         self.assertFalse(report["passed"])
-        self.assertEqual(report["topics"]["/lidar/points"], {"recorded": 0, "replayed": 0, "equal": False})
+        self.assertEqual(report["streams"]["lidar"], {"recorded": 0, "replayed": 0, "equal": False})
 
     def test_a_message_lost_in_the_replay_fails_where_it_was_lost(self):
-        report = check_replay.compare(bag(), bag(**{"/imu/data": [b"/imu/data-0"]}))
+        report = check_replay.compare(bag(), bag(imu=[b"imu-0"]))
         self.assertFalse(report["passed"])
-        self.assertEqual(report["topics"]["/imu/data"]["first_difference"], 1)
+        self.assertEqual(report["streams"]["imu"]["first_difference"], 1)
 
     def test_a_changed_payload_fails_although_the_count_matches(self):
-        report = check_replay.compare(bag(), bag(**{"/camera/image_raw": [b"/camera/image_raw-0", b"other"]}))
+        report = check_replay.compare(bag(), bag(camera=[b"camera-0", b"other"]))
         self.assertFalse(report["passed"])
-        self.assertEqual(report["topics"]["/camera/image_raw"]["first_difference"], 1)
+        self.assertEqual(report["streams"]["camera"]["first_difference"], 1)
 
 
 class Recording(unittest.TestCase):
@@ -62,25 +62,23 @@ class Recording(unittest.TestCase):
 
     def stamps(self, seconds=2.0):
         end = int(seconds * 1e9)
-        out = {topic: list(range(period, end + 1, period)) for topic, period in self.PERIODS.items()}
-        out["/tf_static"] = [None]
+        out = {stream: list(range(period, end + 1, period)) for stream, period in self.PERIODS.items()}
+        out["meta"] = [None]
         return out
 
     def problems(self, stamps, heights=(0.05, 3.0, 0.05)):
         return check_recording.completeness(stamps, self.PERIODS, list(heights))
 
     def test_periods_come_from_the_rig_and_the_physics_step(self):
-        ms = {topic: period // 1_000_000 for topic, period in self.PERIODS.items()}
+        ms = {stream: period // 1_000_000 for stream, period in self.PERIODS.items()}
         self.assertEqual(
             ms,
             {
-                "/clock": 2,
-                "/imu/data": 4,
-                "/ground_truth/pose": 4,
-                "/ground_truth/velocity": 4,
-                "/lidar/points": 100,
-                "/camera/image_raw": 20,
-                "/camera/camera_info": 20,
+                "clock": 2,
+                "imu": 4,
+                "truth": 4,
+                "lidar": 100,
+                "camera": 20,
             },
         )
 
@@ -89,26 +87,26 @@ class Recording(unittest.TestCase):
 
     def test_a_missing_message_is_counted(self):
         stamps = self.stamps()
-        del stamps["/imu/data"][100:103]
-        self.assertEqual(self.problems(stamps), ["/imu/data: 3 missing and 0 out of order or repeated, at 4 ms"])
+        del stamps["imu"][100:103]
+        self.assertEqual(self.problems(stamps), ["imu: 3 missing and 0 out of order or repeated, at 4 ms"])
 
     def test_a_repeated_message_fails(self):
         stamps = self.stamps()
-        stamps["/camera/image_raw"].insert(5, stamps["/camera/image_raw"][5])
-        self.assertIn("/camera/image_raw: 0 missing and 1 out of order or repeated, at 20 ms", self.problems(stamps))
+        stamps["camera"].insert(5, stamps["camera"][5])
+        self.assertIn("camera: 0 missing and 1 out of order or repeated, at 20 ms", self.problems(stamps))
 
-    def test_a_topic_without_messages_fails(self):
+    def test_a_stream_without_messages_fails(self):
         stamps = self.stamps()
-        stamps["/tf_static"] = []
-        self.assertEqual(self.problems(stamps), ["/tf_static: no messages"])
+        stamps["meta"] = []
+        self.assertEqual(self.problems(stamps), ["meta: no messages"])
 
-    def test_a_topic_that_starts_late_or_ends_early_fails(self):
+    def test_a_stream_that_starts_late_or_ends_early_fails(self):
         stamps = self.stamps()
-        stamps["/lidar/points"] = stamps["/lidar/points"][2:]
-        stamps["/camera/image_raw"] = stamps["/camera/image_raw"][:-2]
+        stamps["lidar"] = stamps["lidar"][2:]
+        stamps["camera"] = stamps["camera"][:-2]
         problems = self.problems(stamps)
-        self.assertTrue(any(p.startswith("/lidar/points: covers 0.300") for p in problems), problems)
-        self.assertTrue(any(p.startswith("/camera/image_raw: covers") for p in problems), problems)
+        self.assertTrue(any(p.startswith("lidar: covers 0.300") for p in problems), problems)
+        self.assertTrue(any(p.startswith("camera: covers") for p in problems), problems)
 
     def test_a_recording_without_the_whole_flight_fails(self):
         for heights in ((0.05, 1.0, 0.05), (3.0, 3.0, 0.05), (0.05, 3.0, 2.0)):

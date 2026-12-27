@@ -49,7 +49,6 @@ public:
     consumers_stop_.store(true, std::memory_order_release);
     lidar_cv_.notify_all();
     imu_cv_.notify_all();
-    cam_cv_.notify_all();
   }
 
   void stop() {
@@ -57,7 +56,6 @@ public:
     if (stop_.exchange(true)) return;
     lidar_cv_.notify_all();
     imu_cv_.notify_all();
-    cam_cv_.notify_all();
     if (reader_thread_.joinable()) reader_thread_.join();
   }
 
@@ -191,8 +189,7 @@ private:
       }
       lidar_cv_.notify_all();
       imu_cv_.notify_all();
-      cam_cv_.notify_all();
-      return;
+        return;
     }
 
     {
@@ -370,7 +367,6 @@ private:
       cam_recv_ms_ = recv_ms;
       ++cam_seq_;
     }
-    cam_cv_.notify_all();
   }
 
   std::string shm_name_;
@@ -406,7 +402,6 @@ private:
   uint64_t lidar_seq_ = 0;
 
   std::mutex cam_mu_;
-  std::condition_variable cam_cv_;
   std::vector<uint8_t> cam_data_, cam_scratch_;
   int cam_w_ = 0, cam_h_ = 0;
   int64_t cam_recv_ms_ = 0;

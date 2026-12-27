@@ -258,18 +258,18 @@ private:
     // Prune distant cells cleanly via compact rebuild when over budget.
     if (submap_.size > 2800) {
       const double r2_lim = submap_radius * submap_radius;
-      std::vector<SubmapCell> kept;
-      kept.reserve(submap_.size);
+      kept_.clear();
+      kept_.reserve(submap_.size);
       for (const auto &c : submap_.slots) {
         if (!c.occupied) continue;
         double inv_c = 1.0 / static_cast<double>(c.count);
         double dx = c.sx * inv_c - p[0], dy = c.sy * inv_c - p[1], dz = c.sz * inv_c - p[2];
-        if (dx * dx + dy * dy + dz * dz <= r2_lim) kept.push_back(c);
+        if (dx * dx + dy * dy + dz * dz <= r2_lim) kept_.push_back(c);
       }
       for (auto &s : submap_.slots) s.occupied = 0;
       submap_.size = 0;
       const uint32_t mask = static_cast<uint32_t>(submap_.slots.size() - 1);
-      for (const auto &c : kept) {
+      for (const auto &c : kept_) {
         uint32_t i = SubmapTable::hash_k(c.key, mask);
         while (submap_.slots[i].occupied) i = (i + 1) & mask;
         submap_.slots[i] = c;
@@ -334,6 +334,7 @@ private:
 
   SubmapTable submap_;
   uint32_t insert_gen_ = 0;
+  std::vector<SubmapCell> kept_;
   std::vector<std::array<int64_t, 3>> changed_cells_;
   std::vector<double> map_pts_;
   std::vector<uint32_t> map_slots_;
@@ -387,8 +388,8 @@ public:
     dst.r_z = r_z;
     dst.xy_offsets = xy_offsets;
     dst.grid = grid;
-    dst.inflated = inflated;
     dst.inflate_dirty = inflate_dirty;
+    if (!inflate_dirty) dst.inflated = inflated;
   }
 
   void relaxed_into(OccupancyMap &dst) const {
@@ -640,11 +641,6 @@ public:
     Vec3 off = pilot_.frame_offset();
     return {snap.p[0] + snap.v[0] * dt + off[0], snap.p[1] + snap.v[1] * dt + off[1],
             snap.p[2] + snap.v[2] * dt + off[2]};
-  }
-
-  OccupancyMap map_snapshot() const {
-    std::lock_guard<std::mutex> lk(map_mu_);
-    return occ_map_;
   }
 
   void map_snapshot_into(OccupancyMap &dst) const {

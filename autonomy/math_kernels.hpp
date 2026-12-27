@@ -243,8 +243,7 @@ int traj_speed_profile(const double *s_grid, const double *v_lim, const double *
                        double a0, double a_acc, double a_brake, double jerk, double dt, double ds_nom,
                        double *out_s, double *out_v, double *out_a, int max_steps);
 int traj_yaw_profile(const double *heading, int n_heading, double yaw0, double rate0, double yaw_rate,
-                     double yaw_acc, double dt, int hold_after, double *out_y, double *out_w, int max_steps);
-int traj_spline_points(const double *ctrl, int n_ctrl, double ds, double *out_pts, int max_pts);
+                     double yaw_acc, double dt, double *out_y, double *out_w, int max_steps);
 int traj_first_collision(const float *grid, const uint8_t *inflated, int nx, int ny, int nz,
                          const double origin[3], double res, const double *pts, int n_pts, int allow_unknown);
 

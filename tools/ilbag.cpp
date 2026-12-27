@@ -161,15 +161,12 @@ int cmd_record(const std::string &shm_name, const fs::path &bag_dir) {
                  "  \"duration_s\": %.12g,\n"
                  "  \"raw_bytes\": %llu,\n"
                  "  \"compressed_bytes\": %llu,\n"
-                 "  \"topics\": {\n"
-                 "    \"/clock\": %llu,\n"
-                 "    \"/imu/data\": %llu,\n"
-                 "    \"/lidar/points\": %llu,\n"
-                 "    \"/camera/image_raw\": %llu,\n"
-                 "    \"/camera/camera_info\": %llu,\n"
-                 "    \"/tf_static\": 1,\n"
-                 "    \"/ground_truth/pose\": %llu,\n"
-                 "    \"/ground_truth/velocity\": %llu\n"
+                 "  \"streams\": {\n"
+                 "    \"clock\": %llu,\n"
+                 "    \"imu\": %llu,\n"
+                 "    \"lidar\": %llu,\n"
+                 "    \"camera\": %llu,\n"
+                 "    \"truth\": %llu\n"
                  "  }\n"
                  "}\n",
                  kBagVersion, fh.step_ms, static_cast<unsigned long long>(total_msgs), dur_s,
@@ -178,8 +175,6 @@ int cmd_record(const std::string &shm_name, const fs::path &bag_dir) {
                  static_cast<unsigned long long>(counts[ironlark::KIND_IMU]),
                  static_cast<unsigned long long>(counts[ironlark::KIND_LIDAR]),
                  static_cast<unsigned long long>(counts[ironlark::KIND_IMAGE]),
-                 static_cast<unsigned long long>(counts[ironlark::KIND_IMAGE]),
-                 static_cast<unsigned long long>(counts[ironlark::KIND_TRUTH]),
                  static_cast<unsigned long long>(counts[ironlark::KIND_TRUTH]));
     std::fclose(mf);
   }
@@ -537,60 +532,28 @@ static inline void append_sha256(std::vector<uint8_t> &dst, const void *p1, size
   s.final(dst.data() + off);
 }
 
-// Compute per-topic SHA-256 digests directly in C++ without piping multi-GB frames to Python.
-// Topic order matches check_replay.TOPICS:
-// 0:/clock 1:/imu/data 2:/lidar/points 3:/camera/image_raw 4:/camera/camera_info
-// 5:/tf_static 6:/ground_truth/pose 7:/ground_truth/velocity
+// Compute per-stream SHA-256 digests directly in C++ without piping multi-GB frames to Python.
+// Stream order matches check_replay.STREAMS: 0:clock 1:imu 2:lidar 3:camera 4:truth 5:meta
 int cmd_digests(const fs::path &bag_dir) {
   BagDecompressor dec(bag_dir / "recording.ilbag");
-  std::vector<uint8_t> topics[8];
-  topics[0].reserve(32 * 32768);
-  topics[1].reserve(32 * 16384);
-  topics[2].reserve(32 * 1024);
-  topics[3].reserve(32 * 2048);
-  topics[4].reserve(32 * 2048);
-  topics[5].reserve(32);
-  topics[6].reserve(32 * 16384);
-  topics[7].reserve(32 * 16384);
-
+  std::vector<uint8_t> streams[6];
   if (!dec.sensors_json().empty()) {
-    append_sha256(topics[5], dec.sensors_json().data(), dec.sensors_json().size());
+    append_sha256(streams[5], dec.sensors_json().data(), dec.sensors_json().size());
   }
 
   ironlark::WireHeader wh;
   std::vector<uint8_t> payload;
   while (dec.next_frame(wh, payload)) {
-    switch (wh.kind) {
-      case ironlark::KIND_CLOCK:
-        append_sha256(topics[0], &wh, sizeof(wh));
-        break;
-      case ironlark::KIND_IMU:
-        append_sha256(topics[1], &wh, sizeof(wh), payload.data(), payload.size());
-        break;
-      case ironlark::KIND_LIDAR:
-        append_sha256(topics[2], &wh, sizeof(wh), payload.data(), payload.size());
-        break;
-      case ironlark::KIND_IMAGE:
-        append_sha256(topics[3], &wh, sizeof(wh), payload.data(), payload.size());
-        append_sha256(topics[4], &wh, 16, payload.data(), std::min<size_t>(payload.size(), 4));
-        break;
-      case ironlark::KIND_TRUTH:
-        append_sha256(topics[6], &wh, 16, payload.data(), std::min<size_t>(payload.size(), 56));
-        if (payload.size() >= 80) {
-          append_sha256(topics[7], &wh, 16, payload.data() + 56, 24);
-        } else {
-          append_sha256(topics[7], &wh, 16);
-        }
-        break;
-      default:
-        break;
+    if (wh.kind >= ironlark::KIND_CLOCK && wh.kind <= ironlark::KIND_TRUTH) {
+      append_sha256(streams[wh.kind - 1], &wh, sizeof(wh), payload.data(), payload.size());
     }
   }
 
-  for (int i = 0; i < 8; ++i) {
-    uint32_t count = static_cast<uint32_t>(topics[i].size() / 32);
+  for (int i = 0; i < 6; ++i) {
+    uint32_t count = static_cast<uint32_t>(streams[i].size() / 32);
     if (std::fwrite(&count, sizeof(count), 1, stdout) != 1) return 1;
-    if (!topics[i].empty() && std::fwrite(topics[i].data(), 1, topics[i].size(), stdout) != topics[i].size()) return 1;
+    if (!streams[i].empty() && std::fwrite(streams[i].data(), 1, streams[i].size(), stdout) != streams[i].size())
+      return 1;
   }
   std::fflush(stdout);
   return 0;

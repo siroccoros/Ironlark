@@ -1597,7 +1597,7 @@ int traj_speed_profile(const double *s_grid, const double *v_lim, const double *
 }
 
 int traj_yaw_profile(const double *heading, int n_heading, double yaw0, double rate0, double yaw_rate,
-                            double yaw_acc, double dt, int hold_after, double *out_y, double *out_w, int max_steps) {
+                            double yaw_acc, double dt, double *out_y, double *out_w, int max_steps) {
   const double ky = yaw_acc / std::max(yaw_rate, 1e-6);
   const double tol_a = 0.3 * kPi / 180.0;
   const double tol_w = 0.5 * kPi / 180.0;
@@ -1607,7 +1607,7 @@ int traj_yaw_profile(const double *heading, int n_heading, double yaw0, double r
   int max_k = std::min(max_steps - 1, n_heading + static_cast<int>(30.0 / dt));
   while (k < max_k) {
     if (k < n_heading) {
-      if (k < hold_after) target = heading[k];
+      target = heading[k];
     } else if (std::abs(wrap_angle(target - yaw)) < tol_a && std::abs(w) < tol_w) {
       break;
     }
@@ -1622,52 +1622,6 @@ int traj_yaw_profile(const double *heading, int n_heading, double yaw0, double r
   out_y[k] = (std::abs(wrap_angle(target - yaw)) < tol_a) ? target : yaw;
   out_w[k] = 0.0;
   return k + 1;
-}
-
-int traj_spline_points(const double *ctrl, int n_ctrl, double ds, double *out_pts, int max_pts) {
-  if (n_ctrl <= 0 || max_pts <= 0) return 0;
-  const int nC = n_ctrl + 4;
-  auto getC = [&](int idx) -> const double * {
-    if (idx < 2) return &ctrl[0];
-    if (idx >= n_ctrl + 2) return &ctrl[(n_ctrl - 1) * 3];
-    return &ctrl[(idx - 2) * 3];
-  };
-
-  int out_n = 0;
-  for (int i = 0; i < nC - 3; ++i) {
-    const double *c0 = getC(i);
-    const double *c1 = getC(i + 1);
-    const double *c2 = getC(i + 2);
-    const double *c3 = getC(i + 3);
-    auto seg_dist = [](const double *a, const double *b) {
-      double dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
-      return std::sqrt(dx * dx + dy * dy + dz * dz);
-    };
-    double span = std::max({seg_dist(c0, c1), seg_dist(c1, c2), seg_dist(c2, c3)});
-    if (span < 1e-9) continue;
-    int n = std::min(400, std::max(4, static_cast<int>(std::ceil(1.5 * span / ds))));
-    constexpr double inv6 = 1.0 / 6.0;
-    double a3[3], a2[3], a1[3], a0[3];
-    for (int k = 0; k < 3; ++k) {
-      a3[k] = (-c0[k] + 3.0 * c1[k] - 3.0 * c2[k] + c3[k]) * inv6;
-      a2[k] = (3.0 * c0[k] - 6.0 * c1[k] + 3.0 * c2[k]) * inv6;
-      a1[k] = (-3.0 * c0[k] + 3.0 * c2[k]) * inv6;
-      a0[k] = (c0[k] + 4.0 * c1[k] + c2[k]) * inv6;
-    }
-    const double inv_n = 1.0 / static_cast<double>(n);
-    for (int j = 0; j < n && out_n < max_pts - 1; ++j) {
-      double u = j * inv_n;
-      out_pts[out_n * 3 + 0] = ((a3[0] * u + a2[0]) * u + a1[0]) * u + a0[0];
-      out_pts[out_n * 3 + 1] = ((a3[1] * u + a2[1]) * u + a1[1]) * u + a0[1];
-      out_pts[out_n * 3 + 2] = ((a3[2] * u + a2[2]) * u + a1[2]) * u + a0[2];
-      ++out_n;
-    }
-  }
-  const double *last = &ctrl[(n_ctrl - 1) * 3];
-  out_pts[out_n * 3 + 0] = last[0];
-  out_pts[out_n * 3 + 1] = last[1];
-  out_pts[out_n * 3 + 2] = last[2];
-  return out_n + 1;
 }
 
 int traj_first_collision(const float *grid, const uint8_t *inflated, int nx, int ny, int nz,
