@@ -169,15 +169,13 @@ public:
     if (map) map->inflated_obstacles();
   }
 
-  void invalidate_cache() const { clear2d_ready_ = false; }
-
   const std::vector<double> &clear2d() const {
-    if (!clear2d_ready_) {
+    if (clear2d_version_ != map->version) {
       int z0 = std::max(0, static_cast<int>((band.first - map->origin[2]) / map->resolution));
       int z1 = std::min(map->nz, static_cast<int>((band.second - map->origin[2]) / map->resolution) + 1);
       clear2d_.resize(static_cast<size_t>(map->nx) * map->ny);
       kernels::map_clear2d(map->grid.data(), map->nx, map->ny, map->nz, z0, z1, map->resolution, clear2d_.data());
-      clear2d_ready_ = true;
+      clear2d_version_ = map->version;
     }
     return clear2d_;
   }
@@ -188,7 +186,7 @@ public:
     if (!map->in_bounds(ix, iy, iz)) return true;
     int idx = map->flat_idx(ix, iy, iz);
     if (map->inflated_obstacles()[idx]) return true;
-    if (!allow_unknown && !(map->grid[idx] < -0.45f)) return true;
+    if (!allow_unknown && !(map->grid[idx] < kernels::kFreeLogOdds)) return true;
     return false;
   }
 
@@ -212,12 +210,12 @@ public:
     int ix, iy, iz;
     map->world_to_idx(p, ix, iy, iz);
     if (!map->in_bounds(ix, iy, iz)) return false;
-    return map->grid[map->flat_idx(ix, iy, iz)] < -0.45f;
+    return map->grid[map->flat_idx(ix, iy, iz)] < kernels::kFreeLogOdds;
   }
 
 private:
   mutable std::vector<double> clear2d_;
-  mutable bool clear2d_ready_ = false;
+  mutable uint64_t clear2d_version_ = 0;
 };
 
 inline int first_collision(const MapView &view, std::span<const Vec3> pts, bool allow_unknown = true) {
@@ -701,9 +699,11 @@ inline std::shared_ptr<Trajectory> pack_trajectory(double t0, const Geometry &ge
 
   tr->vec_slab_ = std::make_unique<Vec3[]>(3 * ng);
   Vec3 *vp = tr->vec_slab_.get();
-  std::memcpy(vp, geo.P.data(), ng * sizeof(Vec3));
-  std::memcpy(vp + ng, geo.T.data(), ng * sizeof(Vec3));
-  std::memcpy(vp + 2 * ng, geo.K.data(), ng * sizeof(Vec3));
+  if (ng > 0) {
+    std::memcpy(vp, geo.P.data(), ng * sizeof(Vec3));
+    std::memcpy(vp + ng, geo.T.data(), ng * sizeof(Vec3));
+    std::memcpy(vp + 2 * ng, geo.K.data(), ng * sizeof(Vec3));
+  }
   tr->P = {vp, ng};
   tr->T = {vp + ng, ng};
   tr->K = {vp + 2 * ng, ng};

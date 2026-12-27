@@ -288,6 +288,7 @@ public:
   std::vector<float> grid;
   mutable std::vector<uint8_t> inflated;
   mutable bool inflate_dirty = true;
+  uint64_t version = 1;
   int r_xy = 3;
   int r_z = 2;
   std::vector<int32_t> xy_offsets;  // pairs (ox, oy)
@@ -318,6 +319,7 @@ public:
     dst.grid = grid;
     dst.inflate_dirty = inflate_dirty;
     if (!inflate_dirty) dst.inflated = inflated;
+    ++dst.version;
   }
 
   void relaxed_into(OccupancyMap &dst) const {
@@ -328,6 +330,7 @@ public:
       dst.build_xy_offsets(dst.r_xy);
     }
     dst.inflate_dirty = true;
+    ++dst.version;
   }
 
   OccupancyMap relaxed_copy() const {
@@ -362,6 +365,7 @@ public:
     kernels::occ_update_body(grid.data(), nx, ny, nz, origin.data(), resolution, sensor_pos.data(), R.data(),
                              p_nav.data(), pts_body, n_pts, pt_stride, max_ray, ray_stride);
     inflate_dirty = true;
+    ++version;
   }
 
   const std::vector<uint8_t> &inflated_obstacles() const {

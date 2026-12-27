@@ -537,8 +537,9 @@ static inline void append_sha256(std::vector<uint8_t> &dst, const void *p1, size
 int cmd_digests(const fs::path &bag_dir) {
   BagDecompressor dec(bag_dir / "recording.ilbag");
   std::vector<uint8_t> streams[6];
-  if (!dec.sensors_json().empty()) {
-    append_sha256(streams[5], dec.sensors_json().data(), dec.sensors_json().size());
+  if (dec.has_meta() || !dec.sensors_json().empty()) {
+    append_sha256(streams[5], dec.has_meta() ? dec.meta_prefix() : nullptr,
+                  dec.has_meta() ? kMetaPrefixBytes : 0, dec.sensors_json().data(), dec.sensors_json().size());
   }
 
   ironlark::WireHeader wh;

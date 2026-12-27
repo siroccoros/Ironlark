@@ -545,6 +545,31 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     tc.check("test_astar_doorway_and_los_safety", ok, ok ? ("waypoints=" + std::to_string(path.size())) : "failed");
   }
 
+  // 5b. Amanatides-Woo 3D DDA pinhole, single-corner, near-axis, OOB, and allow_unknown edge cases
+  {
+    nav::OccupancyMap occ({0.0, 0.0, 0.0}, {5.0, 5.0, 5.0}, 1.0, 0.1, 0.0);
+    std::fill(occ.grid.begin(), occ.grid.end(), -2.0f);
+    // Block (2,1,2) and (1,2,2) -> diagonal pinhole between (1,1,2) and (2,2,2)
+    occ.inflated.assign(occ.grid.size(), 0);
+    occ.inflate_dirty = false;
+    occ.inflated[occ.flat_idx(2, 1, 2)] = 1;
+    occ.inflated[occ.flat_idx(1, 2, 2)] = 1;
+    bool pinhole_rej = !nav::line_is_clear(occ, {1.5, 1.5, 2.5}, {2.5, 2.5, 2.5}, true);
+    // Unblock one side -> single-corner diagonal pass MUST be allowed (matches planner_astar)
+    occ.inflated[occ.flat_idx(1, 2, 2)] = 0;
+    bool corner_ok = nav::line_is_clear(occ, {1.5, 1.5, 2.5}, {2.5, 2.5, 2.5}, true);
+    // Exact-integer start with negative direction, near-boundary endpoint inside grid, and OOB rejection
+    bool neg_ok = nav::line_is_clear(occ, {4.0, 0.5, 2.5}, {0.5, 0.5, 2.5}, true);
+    bool near_edge_ok = nav::line_is_clear(occ, {0.5, 0.5, 0.5}, {4.9999999999, 4.5, 0.5}, true);
+    bool oob_rej = !nav::line_is_clear(occ, {0.5, 0.5, 0.5}, {5.2, 0.5, 0.5}, true);
+    // Unknown cell check: allow_unknown=true passes, allow_unknown=false rejects
+    occ.grid[occ.flat_idx(2, 3, 2)] = 0.0f;
+    bool unk_allow = nav::line_is_clear(occ, {0.5, 3.5, 2.5}, {4.5, 3.5, 2.5}, true);
+    bool unk_deny = !nav::line_is_clear(occ, {0.5, 3.5, 2.5}, {4.5, 3.5, 2.5}, false);
+    tc.check("test_dda_3d_pinhole_and_boundaries",
+             pinhole_rej && corner_ok && neg_ok && near_edge_ok && oob_rej && unk_allow && unk_deny);
+  }
+
   // 6. 6-DoF LIO ICP recovery accuracy
   {
     auto room = make_synthetic_room_cloud();
@@ -988,12 +1013,23 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
           stream.insert(stream.end(), false_stx.begin(), false_stx.end());
           stream.insert(stream.end(), f_lp.begin(), f_lp.end());
           stream.insert(stream.end(), f_v2.begin(), f_v2.end());
-          // Send in tiny 3-byte chunks to stress incremental TCP reassembly
-          for (size_t off = 0; off < stream.size(); off += 3) {
-            size_t chunk = std::min<size_t>(3, stream.size() - off);
+          // Also stream 600 valid v1 heartbeats (~10.2 KB * 2 > 20 KB) to stress rx_[16384] compaction
+          for (int k = 0; k < 600; ++k) {
+            auto f_bulk = build_v1(0, &hb, sizeof(hb), static_cast<uint8_t>(k & 0xFF));
+            stream.insert(stream.end(), f_bulk.begin(), f_bulk.end());
+          }
+          // Send initial frames in tiny 3-byte chunks, then bulk stream in 4 KB chunks across compaction boundary
+          size_t split = std::min<size_t>(160, stream.size());
+          for (size_t off = 0; off < split; off += 3) {
+            size_t chunk = std::min<size_t>(3, split - off);
             ssize_t ign = ::send(c1, stream.data() + off, chunk, MSG_NOSIGNAL);
             (void)ign;
             ::usleep(500);
+          }
+          for (size_t off = split; off < stream.size(); off += 4096) {
+            size_t chunk = std::min<size_t>(4096, stream.size() - off);
+            ssize_t ign = ::send(c1, stream.data() + off, chunk, MSG_NOSIGNAL);
+            (void)ign;
           }
           ::close(c1);
         }
@@ -1011,12 +1047,18 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
       int r1 = c_ok ? conn.recv_msg(m1, 2000) : -1;
       int r2 = c_ok ? conn.recv_msg(m2, 2000) : -1;
       int r3 = c_ok ? conn.recv_msg(m3, 2000) : -1;
+      int bulk_ok = 0;
+      for (int k = 0; k < 600; ++k) {
+        mav::MavMsg mb{};
+        if (conn.recv_msg(mb, 2000) == 1 && mb.msgid == 0 && mb.u.hb.custom_mode == 4) ++bulk_ok;
+      }
       int r4 = c_ok ? conn.recv_msg(m4, 2000) : 0;  // must hit EOF (-1)
       conn.close_sock();
 
       bool parse_ok = (r1 == 1 && m1.msgid == 0 && m1.u.hb.custom_mode == 4 && r2 == 1 && m2.msgid == 32 &&
                        std::abs(m2.u.local_pos.x - 1.25f) < 1e-5f && r3 == 1 && m3.msgid == 30 &&
-                       std::abs(m3.u.att.yaw - 0.75f) < 1e-5f && m3.u.att.yawspeed == 0.0f && r4 == -1);
+                       std::abs(m3.u.att.yaw - 0.75f) < 1e-5f && m3.u.att.yawspeed == 0.0f && bulk_ok == 600 &&
+                       r4 == -1);
 
       // Verify MavlinkPilot::wait() wakes quickly on EOF instead of hanging 90s
       mav::MavlinkPilot pilot("tcp:127.0.0.1:" + std::to_string(port), {}, {});
@@ -1289,6 +1331,7 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     ironlark::ShmWriter writer(shm_name, meta);
     shm::NativeShmSub sub(shm_name, false);
     for (int w = 0; w < 200 && writer.active_reader_count() < 1; ++w) ::usleep(1000);
+    bool attached = (writer.active_reader_count() >= 1);
     std::atomic<bool> done{false};
     std::thread notifier([&] {
       int64_t ms = 100;
@@ -1299,8 +1342,9 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     });
     // Send a few IMU frames then trigger EOF while notifier hammers notify_lidar_done()
     double imu_vals[10] = {0, 0, 0, 1, 0, 0, 0, 0, 0, 9.81};
+    bool wrote_ok = true;
     for (int i = 1; i <= 10; ++i)
-      writer.write_frame(ironlark::KIND_IMU, static_cast<int64_t>(i) * 4000000LL, imu_vals, sizeof(imu_vals));
+      wrote_ok &= writer.write_frame(ironlark::KIND_IMU, static_cast<int64_t>(i) * 4000000LL, imu_vals, sizeof(imu_vals));
     writer.finish_and_wait(1, 1000);
     ::usleep(10000);
     sub.stop_consumers();
@@ -1308,7 +1352,7 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     notifier.join();
     sub.stop();
     writer.close_and_unlink();
-    tc.check("test_shm_sub_shutdown_race", true);
+    tc.check("test_shm_sub_shutdown_race", attached && wrote_ok);
   }
 
   // 17. ilbag record/play ShmStaticMeta extrinsics bit-exact round-trip
@@ -2414,6 +2458,10 @@ int main(int argc, char **argv) {
   // 7. --dump or --ratchet (single candidate budget builder shared by both)
   // ==========================================================================
   if (dump_measured || ratchet) {
+#ifdef IRONLARK_SANITIZED
+    std::fprintf(stderr, "REFUSED: --dump/--ratchet cannot run under sanitizers (alloc tracking disabled).\n");
+    return 1;
+#endif
     auto r3 = [](double x) { return std::round(x * 1000.0) / 1000.0; };
     auto r2 = [](double x) { return std::round(x * 100.0) / 100.0; };
     auto r1 = [](double x) { return std::round(x * 10.0) / 10.0; };

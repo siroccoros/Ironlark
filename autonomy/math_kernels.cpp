@@ -237,6 +237,7 @@ int LioTree::query_1nn(double qx, double qy, double qz, double max_d2, double &b
 }
 
 void LioTree::query_knn(double qx, double qy, double qz, int k, int *out_idx) const {
+  k = std::clamp(k, 0, 8);
   double best_d2[8];
   int best_i[8];
   for (int i = 0; i < k; ++i) {
@@ -332,22 +333,27 @@ void LioTree::compute_normals() {
   int k = std::min(6, n);
   if (k < 4) return;
   int nbrs[8];
-  const double inv_k = 1.0 / static_cast<double>(k);
   for (int i = 0; i < n; ++i) {
     const double *p = &pts[static_cast<size_t>(i) * 3];
     query_knn(p[0], p[1], p[2], k, nbrs);
+    int valid_k = 0;
     double mx = 0, my = 0, mz = 0;
     for (int j = 0; j < k; ++j) {
+      if (nbrs[j] < 0) continue;
       const double *q = &pts[static_cast<size_t>(nbrs[j]) * 3];
       mx += q[0];
       my += q[1];
       mz += q[2];
+      ++valid_k;
     }
-    mx *= inv_k;
-    my *= inv_k;
-    mz *= inv_k;
+    if (valid_k < 4) continue;
+    const double inv_vk = 1.0 / static_cast<double>(valid_k);
+    mx *= inv_vk;
+    my *= inv_vk;
+    mz *= inv_vk;
     double cov[6] = {0, 0, 0, 0, 0, 0};
     for (int j = 0; j < k; ++j) {
+      if (nbrs[j] < 0) continue;
       const double *q = &pts[static_cast<size_t>(nbrs[j]) * 3];
       double dx = q[0] - mx, dy = q[1] - my, dz = q[2] - mz;
       cov[0] += dx * dx;
@@ -358,7 +364,7 @@ void LioTree::compute_normals() {
       cov[5] += dz * dz;
     }
     for (int c = 0; c < 6; ++c)
-      cov[c] *= inv_k;
+      cov[c] *= inv_vk;
     double evals[3], evecs[9];
     sym_eigh_3x3(cov, evals, evecs);
     normals[static_cast<size_t>(i) * 3 + 0] = evecs[0];
@@ -408,9 +414,9 @@ inline bool line_is_clear_impl(const float *grid, const uint8_t *inflated, int n
   if (ix == ex && iy == ey && iz == ez) return true;
 
   const double dx = gx1 - gx0, dy = gy1 - gy0, dz = gz1 - gz0;
-  const int sx = (dx > 1e-12) ? 1 : (dx < -1e-12 ? -1 : 0);
-  const int sy = (dy > 1e-12) ? 1 : (dy < -1e-12 ? -1 : 0);
-  const int sz = (dz > 1e-12) ? 1 : (dz < -1e-12 ? -1 : 0);
+  const int sx = (dx > 0.0) ? 1 : (dx < 0.0 ? -1 : 0);
+  const int sy = (dy > 0.0) ? 1 : (dy < 0.0 ? -1 : 0);
+  const int sz = (dz > 0.0) ? 1 : (dz < 0.0 ? -1 : 0);
 
   double tmx = (sx > 0) ? ((ix + 1 - gx0) / dx) : ((sx < 0) ? ((ix - gx0) / dx) : 1e30);
   double tmy = (sy > 0) ? ((iy + 1 - gy0) / dy) : ((sy < 0) ? ((iy - gy0) / dy) : 1e30);
@@ -424,9 +430,10 @@ inline bool line_is_clear_impl(const float *grid, const uint8_t *inflated, int n
   for (int step = 0; step < max_steps; ++step) {
     const double t_next = std::min({tmx, tmy, tmz});
     if (t_next > 1.0 + kTie) break;
-    const bool mx = (sx != 0 && tmx <= t_next + kTie);
-    const bool my = (sy != 0 && tmy <= t_next + kTie);
-    const bool mz = (sz != 0 && tmz <= t_next + kTie);
+    const bool mx = (sx != 0 && ix != ex && tmx <= t_next + kTie);
+    const bool my = (sy != 0 && iy != ey && tmy <= t_next + kTie);
+    const bool mz = (sz != 0 && iz != ez && tmz <= t_next + kTie);
+    if (!mx && !my && !mz) break;
     // Reject diagonal pinholes where BOTH orthogonal neighbors are blocked (matches planner_astar).
     if (mx && my && !ok(ix + sx, iy, iz) && !ok(ix, iy + sy, iz)) return false;
     if (mx && mz && !ok(ix + sx, iy, iz) && !ok(ix, iy, iz + sz)) return false;
