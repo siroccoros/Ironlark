@@ -5,9 +5,7 @@ world-obstacles.json (Webots collision geometry, written by flight_observer), au
 (events and timing the autonomy logged) and lio_trajectory.jsonl.
 
   measure(run) -> dict             used by mission_eval.py (result.json "motion")
-  python3 tests/motion_quality.py RUN...                    print measurements
-  python3 tests/motion_quality.py NEW --strict-against OLD  paired mission check with zero slack
-  python3 tests/motion_quality.py RUN... --gate BASELINE    judge runs against a baseline (see GATE)
+  python3 tests/motion_quality.py RUN... [--save OUT.json]   print/save measurements
 """
 
 import argparse
@@ -390,10 +388,6 @@ def measure(run):
     result_path = run / "result.json"
     if result_path.is_file():
         out["mission_passed"] = int(bool(json.loads(result_path.read_text()).get("passed")))
-    legs = _jsonl(run / "tour.jsonl")
-    if legs:
-        out["tour_legs_arrived"] = sum(1 for leg in legs if leg.get("arrived"))
-        out["tour_landed"] = int(any(leg.get("landed") for leg in legs))
     return out
 
 

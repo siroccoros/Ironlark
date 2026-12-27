@@ -256,16 +256,21 @@ ElfMetrics inspect_elf64(const fs::path &path) {
     m.error = "not ELF64: " + path.string();
     return m;
   }
-  if (eh->e_shoff == 0 || eh->e_shnum == 0 ||
-      eh->e_shoff + static_cast<uint64_t>(eh->e_shnum) * eh->e_shentsize > raw.size()) {
+  if (eh->e_shoff == 0 || eh->e_shnum == 0 || eh->e_shentsize < sizeof(Elf64_Shdr) ||
+      eh->e_shoff > raw.size() ||
+      static_cast<uint64_t>(eh->e_shnum) * eh->e_shentsize > raw.size() - eh->e_shoff ||
+      eh->e_shstrndx >= eh->e_shnum) {
     m.error = "invalid section headers";
     return m;
   }
+  auto sec_in_bounds = [&](const Elf64_Shdr *s) {
+    return s->sh_offset <= raw.size() && s->sh_size <= raw.size() - s->sh_offset;
+  };
   auto shdr = [&](uint16_t i) -> const Elf64_Shdr * {
     return reinterpret_cast<const Elf64_Shdr *>(bytes + eh->e_shoff + static_cast<size_t>(i) * eh->e_shentsize);
   };
   const Elf64_Shdr *shstr = shdr(eh->e_shstrndx);
-  if (shstr->sh_offset + shstr->sh_size > raw.size()) {
+  if (!sec_in_bounds(shstr)) {
     m.error = "corrupt shstrtab";
     return m;
   }
@@ -276,7 +281,9 @@ ElfMetrics inspect_elf64(const fs::path &path) {
   for (uint16_t i = 0; i < eh->e_shnum; ++i) {
     const Elf64_Shdr *s = shdr(i);
     if (s->sh_name >= shstr->sh_size) continue;
-    std::string_view name(shstrtab + s->sh_name);
+    size_t max_len = shstr->sh_size - s->sh_name;
+    size_t nlen = ::strnlen(shstrtab + s->sh_name, max_len);
+    std::string_view name(shstrtab + s->sh_name, nlen);
     if (name == ".text")
       m.text_bytes = static_cast<int64_t>(s->sh_size);
     else if (name == ".eh_frame" || name == ".eh_frame_hdr" || name == ".gcc_except_table")
@@ -289,7 +296,7 @@ ElfMetrics inspect_elf64(const fs::path &path) {
       dynamic_sec = s;
   }
 
-  if (dynsym_sec && dynsym_sec->sh_offset + dynsym_sec->sh_size <= raw.size() && dynsym_sec->sh_entsize > 0) {
+  if (dynsym_sec && sec_in_bounds(dynsym_sec) && dynsym_sec->sh_entsize >= sizeof(Elf64_Sym)) {
     size_t n = dynsym_sec->sh_size / dynsym_sec->sh_entsize;
     for (size_t i = 0; i < n; ++i) {
       const auto *sym = reinterpret_cast<const Elf64_Sym *>(bytes + dynsym_sec->sh_offset + i * dynsym_sec->sh_entsize);
@@ -300,14 +307,15 @@ ElfMetrics inspect_elf64(const fs::path &path) {
 
   if (dynamic_sec && dynamic_sec->sh_link < eh->e_shnum) {
     const Elf64_Shdr *dynstr_sec = shdr(static_cast<uint16_t>(dynamic_sec->sh_link));
-    if (dynamic_sec->sh_offset + dynamic_sec->sh_size <= raw.size() &&
-        dynstr_sec->sh_offset + dynstr_sec->sh_size <= raw.size()) {
+    if (sec_in_bounds(dynamic_sec) && sec_in_bounds(dynstr_sec)) {
       const char *dynstr = reinterpret_cast<const char *>(bytes + dynstr_sec->sh_offset);
       size_t n = dynamic_sec->sh_size / sizeof(Elf64_Dyn);
       const auto *dyns = reinterpret_cast<const Elf64_Dyn *>(bytes + dynamic_sec->sh_offset);
       for (size_t i = 0; i < n; ++i) {
         if (dyns[i].d_tag == DT_NEEDED && dyns[i].d_un.d_val < dynstr_sec->sh_size) {
-          m.dt_needed.emplace_back(dynstr + dyns[i].d_un.d_val);
+          size_t max_len = dynstr_sec->sh_size - dyns[i].d_un.d_val;
+          size_t dlen = ::strnlen(dynstr + dyns[i].d_un.d_val, max_len);
+          m.dt_needed.emplace_back(dynstr + dyns[i].d_un.d_val, dlen);
         }
       }
     }
@@ -382,6 +390,42 @@ std::vector<double> make_synthetic_room_cloud() {
     }
   }
   return pts;
+}
+
+void render_room_scan(const std::vector<double> &room, const Vec3 &pt, double yaw, std::vector<double> &out) {
+  const int n_pts = static_cast<int>(room.size() / 3);
+  out.resize(room.size());
+  Mat3 Rt = kernels::rodrigues({0.0, 0.0, yaw});
+  for (int i = 0; i < n_pts; ++i) {
+    double dx = room[i * 3 + 0] - pt[0], dy = room[i * 3 + 1] - pt[1], dz = room[i * 3 + 2] - pt[2];
+    out[i * 3 + 0] = Rt[0] * dx + Rt[3] * dy + Rt[6] * dz;
+    out[i * 3 + 1] = Rt[1] * dx + Rt[4] * dy + Rt[7] * dz;
+    out[i * 3 + 2] = Rt[2] * dx + Rt[5] * dy + Rt[8] * dz;
+  }
+}
+
+int run_cmd_argv(const std::vector<std::string> &argv, const fs::path &log_out = {},
+                 const std::vector<std::pair<std::string, std::string>> &extra_env = {}) {
+  pid_t pid = ::fork();
+  if (pid < 0) return -1;
+  if (pid == 0) {
+    int fd = ::open(log_out.empty() ? "/dev/null" : log_out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+      ::dup2(fd, STDOUT_FILENO);
+      ::dup2(fd, STDERR_FILENO);
+      ::close(fd);
+    }
+    for (const auto &[k, v] : extra_env) ::setenv(k.c_str(), v.c_str(), 1);
+    std::vector<char *> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const auto &a : argv) cargv.push_back(const_cast<char *>(a.c_str()));
+    cargv.push_back(nullptr);
+    ::execvp(cargv[0], cargv.data());
+    ::_exit(127);
+  }
+  int st = 0;
+  if (::waitpid(pid, &st, 0) != pid) return -1;
+  return WIFEXITED(st) ? WEXITSTATUS(st) : (128 + WTERMSIG(st));
 }
 
 void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
@@ -506,28 +550,13 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     auto room = make_synthetic_room_cloud();
     int n_pts = static_cast<int>(room.size() / 3);
     nav::LidarInertialOdometry lio({0.0, 0.0, 1.5});
-    // First scan at p=(0,0,1.5), R=I -> body_pt = world_pt - p
-    std::vector<double> scan0(room.size());
-    for (int i = 0; i < n_pts; ++i) {
-      scan0[i * 3 + 0] = room[i * 3 + 0] - 0.0;
-      scan0[i * 3 + 1] = room[i * 3 + 1] - 0.0;
-      scan0[i * 3 + 2] = room[i * 3 + 2] - 1.5;
-    }
+    std::vector<double> scan0, scan1;
+    render_room_scan(room, {0.0, 0.0, 1.5}, 0.0, scan0);
     bool ok0 = lio.on_lidar(1.0, scan0.data(), n_pts, kernels::mat3_eye());
 
     // Second scan at true p=(0.35, -0.28, 1.62), yaw=4.5 deg; give identity prior (zero hint!)
     Vec3 p_true = {0.35, -0.28, 1.62};
-    Mat3 R_true = kernels::rodrigues({0.0, 0.0, 4.5 * kernels::kPi / 180.0});
-    std::vector<double> scan1(room.size());
-    for (int i = 0; i < n_pts; ++i) {
-      double dx = room[i * 3 + 0] - p_true[0];
-      double dy = room[i * 3 + 1] - p_true[1];
-      double dz = room[i * 3 + 2] - p_true[2];
-      // body = R_true^T * (world - p_true)
-      scan1[i * 3 + 0] = R_true[0] * dx + R_true[3] * dy + R_true[6] * dz;
-      scan1[i * 3 + 1] = R_true[1] * dx + R_true[4] * dy + R_true[7] * dz;
-      scan1[i * 3 + 2] = R_true[2] * dx + R_true[5] * dy + R_true[8] * dz;
-    }
+    render_room_scan(room, p_true, 4.5 * kernels::kPi / 180.0, scan1);
     bool ok1 = lio.on_lidar(1.1, scan1.data(), n_pts, kernels::mat3_eye());
     double pos_err = kernels::v3_dist(lio.p, p_true);
     double yaw_est = kernels::quaternion_to_euler(kernels::matrix_to_quaternion(lio.R))[2];
@@ -570,12 +599,17 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     tc.check("test_trajectory_c2_retime_brake_continuity", ok);
   }
 
-  // 8. GCS HTTP/1.1 Keep-Alive + ETag 304 + Command Validation Loopback
+  // 8. GCS HTTP/1.1 Keep-Alive + ETag 304 (zero body copy) + Command Validation Loopback
   {
+    int map_body_copies = 0;
     gcs::GcsCallbacks cbs;
     cbs.state_json = [] { return std::string("{\"phase\":\"STANDBY\",\"ok\":true}"); };
-    cbs.map_json_and_etag = [] {
-      return std::make_pair(std::string("{\"nx\":4,\"ny\":4}"), std::string("\"deadbeef\""));
+    cbs.map_response = [&](std::string_view inm, std::string &body_out, std::string &etag_out) {
+      etag_out = "\"deadbeef\"";
+      if (!inm.empty() && inm == etag_out) return false;
+      ++map_body_copies;
+      body_out = "{\"nx\":4,\"ny\":4}";
+      return true;
     };
     cbs.camera_frame = [](uint64_t, nav::CameraFrame &) { return false; };
     cbs.submit_command = [](const json::Value &cmd) {
@@ -621,8 +655,9 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
             "POST /api/command HTTP/1.1\r\nHost: x\r\nContent-Length: 15\r\nConnection: "
             "close\r\n\r\n{\"cmd\":\"bogus\"}");
         ok = (r1.find("200 OK") != std::string::npos && r1.find("STANDBY") != std::string::npos &&
-              r2.find("304 Not Modified") != std::string::npos && r3.find("200 OK") != std::string::npos &&
-              r3.find("hold") != std::string::npos && r4.find("400 Bad Request") != std::string::npos);
+              r2.find("304 Not Modified") != std::string::npos && map_body_copies == 0 &&
+              r3.find("200 OK") != std::string::npos && r3.find("hold") != std::string::npos &&
+              r4.find("400 Bad Request") != std::string::npos);
         ::close(fd);
       }
       srv.shutdown();
@@ -1068,7 +1103,12 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     bool nonblock_ok = false;
     gcs::GcsCallbacks cbs;
     cbs.state_json = [] { return std::string("{\"ok\":true}"); };
-    cbs.map_json_and_etag = [] { return std::make_pair(std::string("{}"), std::string("\"1\"")); };
+    cbs.map_response = [](std::string_view inm, std::string &body, std::string &etag) {
+      etag = "\"1\"";
+      if (inm == etag) return false;
+      body = "{}";
+      return true;
+    };
     cbs.camera_frame = [](uint64_t after, nav::CameraFrame &out) {
       if (after >= 1) return false;
       out.seq = 1;
@@ -1143,7 +1183,14 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     tree.build_index(pts, 5);
     int out_idx[4] = {-1, -1, -1, -1};
     tree.query_knn(5.0, 0.0, 0.0, 4, out_idx);
-    bool knn_ok = (out_idx[0] == 0 && out_idx[1] == 1 && out_idx[2] == 2 && out_idx[3] == 3);
+    // CSR-ordered tree: verify the 4 returned indices are distinct, in-bounds, and ordered by distance (2.5, 10, 12, 14).
+    const double expected_x[4] = {2.5, 10.0, 12.0, 14.0};
+    bool knn_ok = true;
+    for (int i = 0; i < 4; ++i) {
+      if (out_idx[i] < 0 || out_idx[i] >= 5 || std::abs(tree.pts[out_idx[i] * 3] - expected_x[i]) > 1e-9) knn_ok = false;
+      for (int j = 0; j < i; ++j)
+        if (out_idx[i] == out_idx[j]) knn_ok = false;
+    }
 
     // occ_inflate with nz = 70 (> 64) must NOT silently zero out the obstacle map
     const int nx = 6, ny = 6, nz = 70;
@@ -1179,13 +1226,7 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     for (int step = 0; step < 25; ++step) {
       Vec3 pt = {step * 0.12, 0.25 * std::sin(step * 0.25), 1.5 + 0.08 * std::sin(step * 0.2)};
       double yaw = 0.04 * step;
-      Mat3 Rt = kernels::rodrigues({0.0, 0.0, yaw});
-      for (int i = 0; i < n_pts; ++i) {
-        double dx = room[i * 3 + 0] - pt[0], dy = room[i * 3 + 1] - pt[1], dz = room[i * 3 + 2] - pt[2];
-        scan[i * 3 + 0] = Rt[0] * dx + Rt[3] * dy + Rt[6] * dz;
-        scan[i * 3 + 1] = Rt[1] * dx + Rt[4] * dy + Rt[7] * dz;
-        scan[i * 3 + 2] = Rt[2] * dx + Rt[5] * dy + Rt[8] * dz;
-      }
+      render_room_scan(room, pt, yaw, scan);
       Mat3 R_prior = kernels::rodrigues({0.0, 0.0, yaw - 0.01});
       if (!lio.on_lidar(1.0 + step * 0.1, scan.data(), n_pts, R_prior)) all_ok = false;
       if (step == 0) init_submap = lio.submap_size();
@@ -1195,6 +1236,48 @@ void run_unit_tests_and_fuzzers(TestCtx &tc, const fs::path &root) {
     char buf[96];
     std::snprintf(buf, sizeof(buf), "max_err=%.4fm submap=%zu", max_err, lio.submap_size());
     tc.check("test_lio_moving_keyframes_submap", ok, buf);
+  }
+
+  // 15b. LIO >2,800-cell submap-prune path (exercises distant-cell eviction & compact table rebuild)
+  {
+    nav::LidarInertialOdometry lio({0.0, 0.0, 1.5});
+    lio.submap_radius = 12.0;  // tight radius so moving along a long corridor genuinely triggers >2800 prune
+    std::vector<double> scan;
+    scan.reserve(1600 * 3);
+    size_t peak_submap = 0;
+    bool pruned = false;
+    bool all_ok = true;
+    for (int step = 0; step < 30; ++step) {
+      double x0 = step * 1.1;
+      scan.clear();
+      // Textured corridor walls + floor + ceiling around x0 (spanning 30m in X)
+      for (int ix = -15; ix <= 15; ++ix) {
+        double bx = ix * 0.65;
+        for (int iz = 1; iz <= 6; ++iz) {
+          double bz = iz * 0.5 - 1.5;
+          scan.insert(scan.end(), {bx, 5.0, bz, bx, -5.0, bz});
+        }
+        for (int iy = -4; iy <= 4; iy += 2) {
+          scan.insert(scan.end(), {bx, iy * 1.0, -1.5, bx, iy * 1.0, 2.5});
+        }
+      }
+      // Cross-ribs every 6m in world X so longitudinal X is well constrained
+      for (int rx = -12; rx <= 48; rx += 6) {
+        double bx = static_cast<double>(rx) - x0;
+        if (std::abs(bx) > 14.0) continue;
+        for (int iy = -4; iy <= 4; ++iy) {
+          if (std::abs(iy) <= 1) continue;
+          for (int iz = 1; iz <= 5; ++iz) scan.insert(scan.end(), {bx, iy * 1.0, iz * 0.5 - 1.5});
+        }
+      }
+      if (!lio.on_lidar(1.0 + step * 0.5, scan.data(), static_cast<int>(scan.size() / 3), kernels::mat3_eye()))
+        all_ok = false;
+      if (lio.submap_size() < peak_submap) pruned = true;
+      peak_submap = std::max(peak_submap, lio.submap_size());
+    }
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "peak=%zu final=%zu pruned=%d", peak_submap, lio.submap_size(), pruned ? 1 : 0);
+    tc.check("test_lio_submap_prune_gt2800", all_ok && pruned && lio.submap_size() <= 2800, buf);
   }
 
   // 16. NativeShmSub shutdown + notify_lidar_done race stress (ASan/TSan verified)
@@ -1444,15 +1527,7 @@ BenchMetrics run_microbenchmarks() {
     double ang = k * kernels::kTau / kPoses;
     Vec3 pt = {0.22 * std::cos(ang), 0.18 * std::sin(ang), 1.5 + 0.04 * std::sin(ang)};
     double yaw = 0.03 * std::sin(ang);
-    Mat3 Rt = kernels::rodrigues({0.0, 0.0, yaw});
-    for (int i = 0; i < n_room; ++i) {
-      double dx = room[i * 3 + 0] - pt[0];
-      double dy = room[i * 3 + 1] - pt[1];
-      double dz = room[i * 3 + 2] - pt[2];
-      moving_scans[k][i * 3 + 0] = Rt[0] * dx + Rt[3] * dy + Rt[6] * dz;
-      moving_scans[k][i * 3 + 1] = Rt[1] * dx + Rt[4] * dy + Rt[7] * dz;
-      moving_scans[k][i * 3 + 2] = Rt[2] * dx + Rt[5] * dy + Rt[8] * dz;
-    }
+    render_room_scan(room, pt, yaw, moving_scans[k]);
     moving_priors[k] = kernels::rodrigues({0.0, 0.0, yaw - 0.008});
   }
   nav::LidarInertialOdometry lio({0.22, 0.0, 1.5});
@@ -1659,6 +1734,19 @@ FlightOutcome run_one_flight(const fs::path &root, const FlightCase &fc, int ins
   return out;
 }
 
+static constexpr const char *kActiveElfTargets[] = {
+    "autonomy/ironlark-autonomy",
+    "tools/ilbag",
+    "controllers/flight_bridge/flight_bridge.wbplugin.so",
+    "controllers/flight_observer/flight_observer.wbplugin.so",
+};
+
+bool is_active_elf_target(std::string_view rel) {
+  for (const char *t : kActiveElfTargets)
+    if (rel == t) return true;
+  return false;
+}
+
 void check_monotone_obj(const json::Value &base, const json::Value &head, const std::string &prefix, int &checked,
                         std::vector<std::string> &violations) {
   if (!base.is_obj() || !head.is_obj()) {
@@ -1668,13 +1756,18 @@ void check_monotone_obj(const json::Value &base, const json::Value &head, const 
   for (const auto &[k, bv] : base.as_obj()) {
     std::string path = prefix.empty() ? k : (prefix + "." + k);
     if (!head.has(k)) {
+      if (prefix == "elf" && !is_active_elf_target(k)) continue;  // retired binary removed from build.sh
       violations.push_back(path + ": deleted existing budget key");
       continue;
     }
     const json::Value &hv = head.at(k);
     if (bv.is_obj()) {
       check_monotone_obj(bv, hv, path, checked, violations);
-    } else if (bv.is_num() && hv.is_num()) {
+    } else if (bv.is_num()) {
+      if (!hv.is_num()) {
+        violations.push_back(path + ": expected numeric budget value");
+        continue;
+      }
       ++checked;
       bool is_floor = (k.size() >= 4 && k.compare(k.size() - 4, 4, "_min") == 0);
       if (is_floor) {
@@ -1695,13 +1788,14 @@ void check_monotone_obj(const json::Value &base, const json::Value &head, const 
   }
 }
 
+static constexpr const char *kBannedAutonomyTokens[] = {
+    "ground_truth", "world-obstacles", "sim-meta", "imu_get_quaternion", "InertialUnit",
+    "KIND_TRUTH",   "KIND_CLOCK",      "SIM_GPS",  "5762",
+};
+
 void check_autonomy_firewall_text(const std::string &rel, const std::string &stripped_txt,
                                   std::vector<std::string> &violations) {
-  static constexpr const char *kBanned[] = {
-      "ground_truth", "world-obstacles", "sim-meta", "imu_get_quaternion", "InertialUnit",
-      "KIND_TRUTH",   "KIND_CLOCK",      "SIM_GPS",  "5762",
-  };
-  for (const char *needle : kBanned) {
+  for (const char *needle : kBannedAutonomyTokens) {
     if (stripped_txt.find(needle) != std::string::npos) {
       violations.push_back(rel + " contains banned '" + needle + "'");
     }
@@ -1712,21 +1806,22 @@ int run_verify_checks() {
   std::printf("=== Planted-Fault Gate Self-Verification (--verify-checks) ===\n");
   TestCtx tc;
 
-  // 1. Monotone ratchet must catch loosened ceiling AND lowered floor
+  // 1. Monotone ratchet must catch loosened ceiling, lowered floor, AND numeric->string type downgrade
   {
-    json::Value base = json::parse("{\"elf\":{\"a\":{\"file_bytes\":100}},\"flights\":{\"m\":{\"min_clearance_m_min\":1.5}}}");
-    json::Value bad = json::parse("{\"elf\":{\"a\":{\"file_bytes\":101}},\"flights\":{\"m\":{\"min_clearance_m_min\":1.4}}}");
+    json::Value base = json::parse(
+        "{\"elf\":{\"tools/ilbag\":{\"file_bytes\":100}},\"flights\":{\"m\":{\"min_clearance_m_min\":1.5,\"airborne_s_max\":90}}}");
+    json::Value bad = json::parse(
+        "{\"elf\":{\"tools/ilbag\":{\"file_bytes\":101}},\"flights\":{\"m\":{\"min_clearance_m_min\":1.4,\"airborne_s_max\":\"off\"}}}");
     int checked = 0;
     std::vector<std::string> viol;
     check_monotone_obj(base, bad, "", checked, viol);
-    tc.check("planted_fault_monotone_ratchet", viol.size() == 2, "caught=" + std::to_string(viol.size()));
+    tc.check("planted_fault_monotone_ratchet", viol.size() == 3, "caught=" + std::to_string(viol.size()));
   }
 
   // 2. Truth-isolation firewall must catch every banned token outside comments, ignore comments
   {
     bool all_caught = true;
-    for (const char *tok :
-         {"ground_truth", "world-obstacles", "sim-meta", "KIND_TRUTH", "KIND_CLOCK", "SIM_GPS", "5762"}) {
+    for (const char *tok : kBannedAutonomyTokens) {
       std::vector<std::string> v_code, v_cmt;
       check_autonomy_firewall_text("autonomy/x.cpp", strip_comments(std::string("auto s = \"") + tok + "\";", false),
                                    v_code);
@@ -1737,42 +1832,83 @@ int run_verify_checks() {
     tc.check("planted_fault_truth_firewall", all_caught);
   }
 
-  // 3. SHM 1-byte torn payload in 1.23 MB frame must be caught
+  // 3. Real ShmWriter/ShmReader must reject a torn frame (corrupted ring WireHeader magic / length)
   {
-    const size_t body = 640u * 480u * 4u;
-    std::vector<uint8_t> buf(8 + body);
-    uint32_t seq = 7, len32 = static_cast<uint32_t>(body);
-    std::memcpy(buf.data(), &seq, 4);
-    std::memcpy(buf.data() + 4, &len32, 4);
-    uint64_t *w = reinterpret_cast<uint64_t *>(buf.data() + 8);
-    uint64_t base = (static_cast<uint64_t>(seq) << 32) ^ 0xA5A55A5A13572468ULL;
-    for (size_t k = 0; k < body / 8; ++k) w[k] = base ^ (static_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ULL);
-    buf[8 + body - 17] ^= 0x01;  // inject 1-bit tear near tail of 1.23 MB frame
+    std::string shm_name = "/ironlark-pf-tear-" + std::to_string(getpid());
+    ironlark::ShmStaticMeta meta{};
     bool caught = false;
-    for (size_t k = 0; k < body / 8; ++k) {
-      if (w[k] != (base ^ (static_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ULL))) {
-        caught = true;
-        break;
+    try {
+      ironlark::ShmWriter writer(shm_name, meta);
+      ironlark::ShmReader reader;
+      if (reader.attach(shm_name, true, 2000)) {
+        uint8_t payload[64]{};
+        writer.write_frame(ironlark::KIND_IMU, 1000000LL, payload, sizeof(payload));
+        // Corrupt the first WireHeader magic byte directly in shared memory to simulate a torn/corrupt slot
+        auto *ring = reinterpret_cast<uint8_t *>(reader.header()) + ironlark::kShmHeaderBytes;
+        ring[0] ^= 0xFF;
+        auto st = reader.read_next(200, [](const ironlark::WireHeader &, auto &&) {});
+        caught = (st == ironlark::ShmReader::ReadStatus::Error);
+        reader.detach();
       }
+      writer.close_and_unlink();
+    } catch (...) {
+      caught = false;
     }
-    tc.check("planted_fault_shm_1bit_tear", caught);
+    tc.check("planted_fault_shm_corrupt_frame_rejected", caught);
   }
 
-  // 4. MAVLink 1-bit CRC flip must be rejected
+  // 4. Real MavTcpConn parser must reject a 1-bit CRC-flipped packet and recover cleanly on the next valid packet
   {
-    mav::WireHeartbeat hb{4, 2, 3, 128, 4, 3};
-    uint8_t pkt[8 + sizeof(hb)];
-    pkt[0] = 0xFE;
-    pkt[1] = sizeof(hb);
-    pkt[2] = 1;
-    pkt[3] = 1;
-    pkt[4] = 1;
-    pkt[5] = 0;
-    std::memcpy(pkt + 6, &hb, sizeof(hb));
-    uint16_t good = mav::crc16_x25(pkt + 1, 5 + sizeof(hb), 50);
-    pkt[8] ^= 0x01;  // flip 1 payload bit
-    uint16_t bad = mav::crc16_x25(pkt + 1, 5 + sizeof(hb), 50);
-    tc.check("planted_fault_mavlink_crc_flip", good != bad);
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t alen = sizeof(addr);
+    bool caught = false;
+    if (lfd >= 0 && ::bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 && ::listen(lfd, 2) == 0 &&
+        ::getsockname(lfd, reinterpret_cast<sockaddr *>(&addr), &alen) == 0) {
+      int port = ntohs(addr.sin_port);
+      std::thread peer([&] {
+        int c = ::accept(lfd, nullptr, nullptr);
+        if (c >= 0) {
+          auto make_hb = [](uint32_t mode, uint8_t seq) {
+            mav::WireHeartbeat hb{mode, 2, 3, 128, 4, 3};
+            std::vector<uint8_t> pkt(8 + sizeof(hb));
+            pkt[0] = 0xFE;
+            pkt[1] = sizeof(hb);
+            pkt[2] = seq;
+            pkt[3] = 1;
+            pkt[4] = 1;
+            pkt[5] = 0;
+            std::memcpy(pkt.data() + 6, &hb, sizeof(hb));
+            uint16_t crc = mav::crc16_x25(pkt.data() + 1, 5 + sizeof(hb), 50);
+            pkt[6 + sizeof(hb)] = static_cast<uint8_t>(crc & 0xFF);
+            pkt[7 + sizeof(hb)] = static_cast<uint8_t>((crc >> 8) & 0xFF);
+            return pkt;
+          };
+          auto bad = make_hb(99, 1);
+          bad[7] ^= 0x01;  // flip 1 payload bit
+          auto good = make_hb(4, 2);
+          ssize_t ign = ::send(c, bad.data(), bad.size(), MSG_NOSIGNAL);
+          ign = ::send(c, good.data(), good.size(), MSG_NOSIGNAL);
+          (void)ign;
+          ::close(c);
+        }
+      });
+      mav::MavTcpConn conn;
+      mav::MavMsg m{};
+      if (conn.connect_endpoint("tcp:127.0.0.1:" + std::to_string(port))) {
+        int r = conn.recv_msg(m, 1000);
+        // Corrupted mode=99 packet must be skipped; only valid mode=4 packet may surface
+        caught = (r == 1 && m.msgid == 0 && m.u.hb.custom_mode == 4);
+      }
+      conn.close_sock();
+      peer.join();
+    }
+    if (lfd >= 0) ::close(lfd);
+    tc.check("planted_fault_mavlink_crc_flip_rejected", caught);
   }
 
   // 5. Deep JSON nesting & malformed GCS command must throw
@@ -1932,16 +2068,8 @@ int main(int argc, char **argv) {
   // 1. Direct ELF64 Binary, Section, Builder-Leak & DT_NEEDED Gate
   // ==========================================================================
   std::printf("=== 1. ELF64 Binary, Section & DT_NEEDED Gate ===\n");
-  const std::vector<std::string> elf_targets = {
-      "autonomy/ironlark-autonomy",
-      "tools/ilbag",
-      "controllers/flight_bridge/flight_bridge.wbplugin.so",
-      "controllers/flight_bridge/flight_bridge",
-      "controllers/flight_observer/flight_observer.wbplugin.so",
-      "controllers/flight_observer/flight_observer",
-  };
   const std::vector<std::string> banned_libs = {
-      "libpython", "libz.so", "libQt", "libGLU", "librclcpp", "libfastrtps", "librmw",
+      "libpython", "libz.so", "libQt", "libGLU", "librclcpp", "libfastrtps", "librmw", "libController",
   };
   const char *env_user = std::getenv("USER");
   std::string user_home = (env_user && std::strlen(env_user) >= 3) ? (std::string("/home/") + env_user) : "";
@@ -1949,7 +2077,8 @@ int main(int argc, char **argv) {
   std::map<std::string, ElfMetrics> elf_res;
   const double sz_mul = ci_mode ? 1.08 : 1.0;
   const int64_t small_pad = ci_mode ? 256 : 0;
-  for (const auto &rel : elf_targets) {
+  for (const char *rel_c : kActiveElfTargets) {
+    std::string rel(rel_c);
     ElfMetrics m = inspect_elf64(root / rel);
     elf_res[rel] = m;
     if (!m.ok) {
@@ -2091,7 +2220,7 @@ int main(int argc, char **argv) {
       for (const auto &v : violations)
         tc.check("static_firewall", false, v);
     }
-    int sh_rc = std::system(("bash -n \"" + (root / "build.sh").string() + "\" 2>/dev/null").c_str());
+    int sh_rc = run_cmd_argv({"bash", "-n", (root / "build.sh").string()});
     tc.check("shell_syntax_build_sh", sh_rc == 0);
   }
 
@@ -2140,9 +2269,8 @@ int main(int argc, char **argv) {
   if (run_recording_smoke) {
     std::printf("=== 5. Recording + Calibration + Bit-Exact Replay Smoke ===\n");
     fs::path log_p = fs::temp_directory_path() / ("il-gate-rec-" + std::to_string(getpid()) + ".log");
-    std::string cmd = "IRONLARK_NO_WINDOW=1 " + (root / "ironlark").string() + " check --world empty --record > " +
-                      log_p.string() + " 2>&1";
-    int rc1 = std::system(cmd.c_str());
+    const std::string il = (root / "ironlark").string();
+    int rc1 = run_cmd_argv({il, "check", "--world", "empty", "--record"}, log_p, {{"IRONLARK_NO_WINDOW", "1"}});
     std::string log = read_file(log_p);
     std::string run_dir;
     if (auto pos = log.find("Run folder: "); pos != std::string::npos) {
@@ -2151,9 +2279,8 @@ int main(int argc, char **argv) {
     }
     tc.check("flight_empty_record", rc1 == 0 && !run_dir.empty(), run_dir);
     if (rc1 == 0 && !run_dir.empty()) {
-      int rc2 =
-          std::system(((root / "ironlark").string() + " check-recording " + run_dir + " > /dev/null 2>&1").c_str());
-      int rc3 = std::system(((root / "ironlark").string() + " check-replay " + run_dir + " > /dev/null 2>&1").c_str());
+      int rc2 = run_cmd_argv({il, "check-recording", run_dir});
+      int rc3 = run_cmd_argv({il, "check-replay", run_dir});
       tc.check("check_recording_sensor_calibration", rc2 == 0);
       tc.check("check_replay_sha256_bitexact", rc3 == 0);
     }
@@ -2225,38 +2352,43 @@ int main(int argc, char **argv) {
       }
       const auto &fb = budgets.at("flights").at(fc.key);
       const double lat_mul = ci_mode ? 1.6 : 1.0;
-      tc.check_min_dbl(fc.key + " min_clearance_m", mot.at("min_clearance_m").as_num(),
-                       fb.at("min_clearance_m_min").as_num());
-      tc.check_min_dbl(fc.key + " min_upright_cos", mot.at("min_upright_cos").as_num(),
-                       fb.at("min_upright_cos_min").as_num());
-      tc.check_max_dbl(fc.key + " lio_rmse_m", meas.at("lio_rmse_m").as_num(), fb.at("lio_rmse_m_max").as_num());
-      tc.check_max_dbl(fc.key + " src2_ekf_pos_err_p95", mot.at("src2_ekf_pos_err_p95").as_num(),
-                       fb.at("src2_ekf_pos_err_p95_max").as_num());
-      tc.check_max_dbl(fc.key + " return_home_error_m", meas.at("return_home_error_m").as_num(),
-                       fb.at("return_home_error_m_max").as_num());
-      tc.check_max_dbl(fc.key + " stop_overshoot_max_m", mot.at("stop_overshoot_max_m").as_num(),
-                       fb.at("stop_overshoot_max_m_max").as_num());
-      tc.check_max_dbl(fc.key + " airborne_s", mot.at("airborne_s").as_num(), fb.at("airborne_s_max").as_num());
-      tc.check_min_dbl(fc.key + " speed_moving_mean", mot.at("speed_moving_mean").as_num(),
-                       fb.at("speed_moving_mean_min").as_num());
-      tc.check_max_dbl(fc.key + " tilt_p95_deg", mot.at("tilt_p95_deg").as_num(), fb.at("tilt_p95_deg_max").as_num());
-      tc.check_max_dbl(fc.key + " roll_rate_p95_dps", mot.at("roll_rate_p95_dps").as_num(),
-                       fb.at("roll_rate_p95_dps_max").as_num());
-      tc.check_max_dbl(fc.key + " pitch_rate_p95_dps", mot.at("pitch_rate_p95_dps").as_num(),
-                       fb.at("pitch_rate_p95_dps_max").as_num());
-      tc.check_max_dbl(fc.key + " yaw_rate_p95_dps", mot.at("yaw_rate_p95_dps").as_num(),
-                       fb.at("yaw_rate_p95_dps_max").as_num());
-      tc.check_max_dbl(fc.key + " jerk_xy_p95", mot.at("jerk_xy_p95").as_num(), fb.at("jerk_xy_p95_max").as_num());
-      tc.check_max_dbl(fc.key + " plan_s_p95", tim.at("plan_s_p95").as_num(),
-                       fb.at("plan_s_p95_max").as_num() * lat_mul);
-      tc.check_max_dbl(fc.key + " plan_s_max", tim.at("plan_s_max").as_num(),
-                       fb.at("plan_s_max_max").as_num() * lat_mul);
-      tc.check_max_dbl(fc.key + " setpoint_gap_p99_s", tim.at("setpoint_gap_p99_s").as_num(),
-                       fb.at("setpoint_gap_p99_s_max").as_num() * lat_mul);
-      tc.check_min_dbl(fc.key + " frontiers_visited", meas.at("frontiers_visited").as_num(),
-                       fb.at("frontiers_visited_min").as_num());
-      tc.check_min_dbl(fc.key + " interior_free_volume_m3", meas.at("interior_free_volume_m3").as_num(),
-                       fb.at("interior_free_volume_m3_min").as_num());
+      enum Src : uint8_t { Mot, Meas, Tim };
+      struct FlightMetric {
+        const char *name;
+        const char *bkey;
+        Src src;
+        bool is_min;
+        bool scale_lat;
+      };
+      static constexpr FlightMetric kFlightMetrics[] = {
+          {"min_clearance_m", "min_clearance_m_min", Mot, true, false},
+          {"min_upright_cos", "min_upright_cos_min", Mot, true, false},
+          {"lio_rmse_m", "lio_rmse_m_max", Meas, false, false},
+          {"src2_ekf_pos_err_p95", "src2_ekf_pos_err_p95_max", Mot, false, false},
+          {"return_home_error_m", "return_home_error_m_max", Meas, false, false},
+          {"stop_overshoot_max_m", "stop_overshoot_max_m_max", Mot, false, false},
+          {"airborne_s", "airborne_s_max", Mot, false, false},
+          {"speed_moving_mean", "speed_moving_mean_min", Mot, true, false},
+          {"tilt_p95_deg", "tilt_p95_deg_max", Mot, false, false},
+          {"roll_rate_p95_dps", "roll_rate_p95_dps_max", Mot, false, false},
+          {"pitch_rate_p95_dps", "pitch_rate_p95_dps_max", Mot, false, false},
+          {"yaw_rate_p95_dps", "yaw_rate_p95_dps_max", Mot, false, false},
+          {"jerk_xy_p95", "jerk_xy_p95_max", Mot, false, false},
+          {"plan_s_p95", "plan_s_p95_max", Tim, false, true},
+          {"plan_s_max", "plan_s_max_max", Tim, false, true},
+          {"setpoint_gap_p99_s", "setpoint_gap_p99_s_max", Tim, false, true},
+          {"frontiers_visited", "frontiers_visited_min", Meas, true, false},
+          {"interior_free_volume_m3", "interior_free_volume_m3_min", Meas, true, false},
+      };
+      for (const auto &fm : kFlightMetrics) {
+        const auto &src_obj = (fm.src == Mot) ? mot : ((fm.src == Meas) ? meas : tim);
+        double actual = src_obj.at(fm.name).as_num();
+        double lim = fb.at(fm.bkey).as_num() * (fm.scale_lat ? lat_mul : 1.0);
+        if (fm.is_min)
+          tc.check_min_dbl(fc.key + " " + fm.name, actual, lim);
+        else
+          tc.check_max_dbl(fc.key + " " + fm.name, actual, lim);
+      }
       // Live bare-metal resource ceilings for ironlark-autonomy (RAM, CPU, threads, FDs)
       if (fo.proc.peak_pss_kb <= 0) {
         if (fb.has("autonomy_peak_pss_kb_max"))
@@ -2388,10 +2520,15 @@ int main(int argc, char **argv) {
       fs::path tmp = budget_path;
       tmp += ".tmp";
       std::string js = json::dump(budgets, 2) + "\n";
+      bool wrote_ok = false;
       if (FILE *fp = std::fopen(tmp.c_str(), "wb")) {
-        std::fwrite(js.data(), 1, js.size(), fp);
-        std::fclose(fp);
-        std::rename(tmp.c_str(), budget_path.c_str());
+        bool w1 = (std::fwrite(js.data(), 1, js.size(), fp) == js.size());
+        bool w2 = (std::fclose(fp) == 0);
+        wrote_ok = (w1 && w2 && std::rename(tmp.c_str(), budget_path.c_str()) == 0);
+      }
+      if (!wrote_ok) {
+        std::fprintf(stderr, "RATCHET ERROR: failed to write %s\n", budget_path.c_str());
+        return 1;
       }
       std::printf("RATCHET: tightened %d budget(s) in %s\n", tightened, budget_path.c_str());
     } else {

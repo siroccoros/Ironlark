@@ -114,7 +114,6 @@ inline bool solve_6x6(double A[6][6], const double b[6], double x[6]) {
 
 void LioTree::build_index(const double *in_pts, int count) {
   n = count;
-  pts.assign(in_pts, in_pts + static_cast<size_t>(count) * 3);
   // Guarantee load factor <= 0.25 for strict O(1) probing regardless of submap size.
   size_t need = 8192;
   while (need < static_cast<size_t>(count) * 4) need <<= 1;
@@ -135,7 +134,7 @@ void LioTree::build_index(const double *in_pts, int count) {
 
   // Pass 1: count points per 0.65m cell in O(N)
   for (int i = 0; i < count; ++i) {
-    const double *p = &pts[static_cast<size_t>(i) * 3];
+    const double *p = &in_pts[static_cast<size_t>(i) * 3];
     int cx = static_cast<int>(std::floor(p[0] * kInvCell));
     int cy = static_cast<int>(std::floor(p[1] * kInvCell));
     int cz = static_cast<int>(std::floor(p[2] * kInvCell));
@@ -154,32 +153,21 @@ void LioTree::build_index(const double *in_pts, int count) {
     pt_slot[i] = static_cast<int32_t>(slot);
   }
 
-  // Pass 2: prefix-sum offsets + scatter into contiguous CSR arrays
+  // Pass 2: prefix-sum offsets + scatter directly into CSR-ordered pts (zero cell_pts/cell_orig duplication)
   int32_t cursor = 0;
   for (int32_t s : active_slots) {
     tab[s].start = cursor;
     cursor += tab[s].count;
     tab[s].count = 0;
   }
-  cell_pts.resize(static_cast<size_t>(count) * 3);
-  cell_orig.resize(static_cast<size_t>(count));
+  pts.resize(static_cast<size_t>(count) * 3);
   for (int i = 0; i < count; ++i) {
     Bucket &b = tab[pt_slot[i]];
     int32_t dst = b.start + b.count++;
-    cell_orig[dst] = i;
-    cell_pts[static_cast<size_t>(dst) * 3 + 0] = pts[static_cast<size_t>(i) * 3 + 0];
-    cell_pts[static_cast<size_t>(dst) * 3 + 1] = pts[static_cast<size_t>(i) * 3 + 1];
-    cell_pts[static_cast<size_t>(dst) * 3 + 2] = pts[static_cast<size_t>(i) * 3 + 2];
+    pts[static_cast<size_t>(dst) * 3 + 0] = in_pts[static_cast<size_t>(i) * 3 + 0];
+    pts[static_cast<size_t>(dst) * 3 + 1] = in_pts[static_cast<size_t>(i) * 3 + 1];
+    pts[static_cast<size_t>(dst) * 3 + 2] = in_pts[static_cast<size_t>(i) * 3 + 2];
   }
-}
-
-// Incremental build: reuses valid cached normals and recomputes PCA only for dirty points.
-void LioTree::build_incremental(const double *in_pts, int count, const double *cached_normals, const uint8_t *cached_planar,
-                       const uint8_t *valid_mask) {
-  build_index(in_pts, count);
-  normals.assign(cached_normals, cached_normals + static_cast<size_t>(count) * 3);
-  planar.assign(cached_planar, cached_planar + static_cast<size_t>(count));
-  compute_normals(valid_mask);
 }
 
 int LioTree::query_1nn(double qx, double qy, double qz, double max_d2, double &best_d2) const {
@@ -188,8 +176,7 @@ int LioTree::query_1nn(double qx, double qy, double qz, double max_d2, double &b
   int best_idx = -1;
 
   const Bucket *tab = table.data();
-  const double *cp = cell_pts.data();
-  const int32_t *co = cell_orig.data();
+  const double *cp = pts.data();
   const uint32_t g = gen;
   const uint32_t mask = hash_mask;
 
@@ -205,7 +192,7 @@ int LioTree::query_1nn(double qx, double qy, double qz, double max_d2, double &b
           const double d2 = dx * dx + dy * dy + dz * dz;
           if (d2 < best_d2) {
             best_d2 = d2;
-            best_idx = co[i];
+            best_idx = i;
           }
         }
         return;
@@ -230,13 +217,11 @@ int LioTree::query_1nn(double qx, double qy, double qz, double max_d2, double &b
   if (x0 == cx0 && x1 == cx0 && y0 == cy0 && y1 == cy0 && z0 == cz0 && z1 == cz0) return best_idx;
 
   for (int cx = x0; cx <= x1; ++cx) {
-    const int64_t kx = static_cast<int64_t>(cx + (1 << 20)) << 42;
     for (int cy = y0; cy <= y1; ++cy) {
-      const int64_t kxy = kx | ((static_cast<int64_t>(cy + (1 << 20)) & 0x1FFFFFLL) << 21);
       for (int cz = z0; cz <= z1; ++cz) {
         if (cx == cx0 && cy == cy0 && cz == cz0) continue;
         const double prev = best_d2;
-        probe_cell(kxy | (static_cast<int64_t>(cz + (1 << 20)) & 0x1FFFFFLL));
+        probe_cell(cell_key(cx, cy, cz));
         if (best_d2 < prev) {
           r = std::sqrt(best_d2);
           x1 = static_cast<int>(std::floor((qx + r) * kInvCell));
@@ -264,12 +249,11 @@ void LioTree::query_knn(double qx, double qy, double qz, int k, int *out_idx) co
   const int cy0 = static_cast<int>(std::floor(qy * kInvCell));
   const int cz0 = static_cast<int>(std::floor(qz * kInvCell));
   const Bucket *tab = table.data();
-  const double *cp = cell_pts.data();
-  const int32_t *co = cell_orig.data();
+  const double *cp = pts.data();
   const uint32_t g = gen;
   const uint32_t mask = hash_mask;
 
-  auto insert_cand = [&](double d2, int orig) {
+  auto insert_cand = [&](double d2, int idx) {
     if (d2 < worst) {
       int pos = k - 1;
       while (pos > 0 && d2 < best_d2[pos - 1]) {
@@ -278,7 +262,7 @@ void LioTree::query_knn(double qx, double qy, double qz, int k, int *out_idx) co
         --pos;
       }
       best_d2[pos] = d2;
-      best_i[pos] = orig;
+      best_i[pos] = idx;
       worst = best_d2[k - 1];
       if (found < k) ++found;
     }
@@ -293,7 +277,7 @@ void LioTree::query_knn(double qx, double qy, double qz, int k, int *out_idx) co
           const double dx = cp[i * 3 + 0] - qx;
           const double dy = cp[i * 3 + 1] - qy;
           const double dz = cp[i * 3 + 2] - qz;
-          insert_cand(dx * dx + dy * dy + dz * dz, co[i]);
+          insert_cand(dx * dx + dy * dy + dz * dz, i);
         }
         return;
       }
@@ -302,26 +286,20 @@ void LioTree::query_knn(double qx, double qy, double qz, int k, int *out_idx) co
   };
 
   // Ring 1: 3x3x3 neighborhood covers >= 0.65m in every direction.
-  for (int cx = cx0 - 1; cx <= cx0 + 1; ++cx) {
-    const int64_t kx = static_cast<int64_t>(cx + (1 << 20)) << 42;
-    for (int cy = cy0 - 1; cy <= cy0 + 1; ++cy) {
-      const int64_t kxy = kx | ((static_cast<int64_t>(cy + (1 << 20)) & 0x1FFFFFLL) << 21);
+  for (int cx = cx0 - 1; cx <= cx0 + 1; ++cx)
+    for (int cy = cy0 - 1; cy <= cy0 + 1; ++cy)
       for (int cz = cz0 - 1; cz <= cz0 + 1; ++cz)
-        scan_cell(kxy | (static_cast<int64_t>(cz + (1 << 20)) & 0x1FFFFFLL));
-    }
-  }
+        scan_cell(cell_key(cx, cy, cz));
 
   // Ring 2: 5x5x5 outer shell covers >= 1.30m in every direction.
   if (found < k || worst > kCellSize * kCellSize) {
     for (int cx = cx0 - 2; cx <= cx0 + 2; ++cx) {
-      const int64_t kx = static_cast<int64_t>(cx + (1 << 20)) << 42;
       const bool bx = (cx == cx0 - 2 || cx == cx0 + 2);
       for (int cy = cy0 - 2; cy <= cy0 + 2; ++cy) {
-        const int64_t kxy = kx | ((static_cast<int64_t>(cy + (1 << 20)) & 0x1FFFFFLL) << 21);
         const bool bxy = bx || (cy == cy0 - 2 || cy == cy0 + 2);
         for (int cz = cz0 - 2; cz <= cz0 + 2; ++cz) {
           if (!bxy && cz >= cz0 - 1 && cz <= cz0 + 1) continue;
-          scan_cell(kxy | (static_cast<int64_t>(cz + (1 << 20)) & 0x1FFFFFLL));
+          scan_cell(cell_key(cx, cy, cz));
         }
       }
     }
@@ -330,7 +308,7 @@ void LioTree::query_knn(double qx, double qy, double qz, int k, int *out_idx) co
   // Rare fallback if fewer than k points lie within 1.30m (isolated outlier).
   if (found < k || worst > (2.0 * kCellSize) * (2.0 * kCellSize)) {
     for (int i = 0; i < n; ++i) {
-      const double *p = &pts[static_cast<size_t>(i) * 3];
+      const double *p = &cp[static_cast<size_t>(i) * 3];
       const double dx = p[0] - qx, dy = p[1] - qy, dz = p[2] - qz;
       const double d2 = dx * dx + dy * dy + dz * dz;
       if (d2 >= worst) continue;
@@ -348,17 +326,14 @@ void LioTree::query_knn(double qx, double qy, double qz, int k, int *out_idx) co
     out_idx[i] = best_i[i];
 }
 
-void LioTree::compute_normals(const uint8_t *valid_mask) {
-  if (!valid_mask) {
-    normals.assign(static_cast<size_t>(n) * 3, 0.0);
-    planar.assign(static_cast<size_t>(n), 0);
-  }
+void LioTree::compute_normals() {
+  normals.assign(static_cast<size_t>(n) * 3, 0.0);
+  planar.assign(static_cast<size_t>(n), 0);
   int k = std::min(6, n);
   if (k < 4) return;
   int nbrs[8];
   const double inv_k = 1.0 / static_cast<double>(k);
   for (int i = 0; i < n; ++i) {
-    if (valid_mask && valid_mask[i]) continue;
     const double *p = &pts[static_cast<size_t>(i) * 3];
     query_knn(p[0], p[1], p[2], k, nbrs);
     double mx = 0, my = 0, mz = 0;
@@ -399,68 +374,77 @@ void LioTree::compute_normals(const uint8_t *valid_mask) {
 
 inline bool cell_clear(const float *grid, const uint8_t *inflated, int nx, int ny, int nz, int ix, int iy, int iz,
                        int allow_unknown) {
-  if (ix < 0 || ix >= nx || iy < 0 || iy >= ny || iz < 0 || iz >= nz) return false;
+  if (static_cast<unsigned>(ix) >= static_cast<unsigned>(nx) ||
+      static_cast<unsigned>(iy) >= static_cast<unsigned>(ny) ||
+      static_cast<unsigned>(iz) >= static_cast<unsigned>(nz))
+    return false;
   int idx = (ix * ny + iy) * nz + iz;
   if (inflated[idx]) return false;
-  if (!allow_unknown && !(grid[idx] < -0.45f)) return false;
+  if (!allow_unknown && !(grid[idx] < kFreeLogOdds)) return false;
   return true;
 }
 
+// Exact Amanatides-Woo 3D DDA with simultaneous face-crossing (corner-grazing) checks.
 inline bool line_is_clear_impl(const float *grid, const uint8_t *inflated, int nx, int ny, int nz,
                                const double origin[3], double res, const double a[3], const double b[3],
                                int allow_unknown) {
   const double inv_res = 1.0 / res;
-  const double d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+  const double gx0 = (a[0] - origin[0]) * inv_res;
+  const double gy0 = (a[1] - origin[1]) * inv_res;
+  const double gz0 = (a[2] - origin[2]) * inv_res;
+  const double gx1 = (b[0] - origin[0]) * inv_res;
+  const double gy1 = (b[1] - origin[1]) * inv_res;
+  const double gz1 = (b[2] - origin[2]) * inv_res;
 
-  double stack_ts[512];
-  std::vector<double> heap_ts;
-  double *ts = stack_ts;
-  int nt = 0;
-  int cap = 512;
-  auto push_t = [&](double v) {
-    if (nt >= cap) {
-      if (heap_ts.empty()) heap_ts.assign(stack_ts, stack_ts + nt);
-      heap_ts.push_back(v);
-      ts = heap_ts.data();
-      cap = static_cast<int>(heap_ts.capacity());
-      ++nt;
-    } else {
-      ts[nt++] = v;
+  int ix = static_cast<int>(std::floor(gx0));
+  int iy = static_cast<int>(std::floor(gy0));
+  int iz = static_cast<int>(std::floor(gz0));
+  const int ex = static_cast<int>(std::floor(gx1));
+  const int ey = static_cast<int>(std::floor(gy1));
+  const int ez = static_cast<int>(std::floor(gz1));
+
+  auto ok = [&](int x, int y, int z) { return cell_clear(grid, inflated, nx, ny, nz, x, y, z, allow_unknown); };
+  if (!ok(ix, iy, iz) || !ok(ex, ey, ez)) return false;
+  if (ix == ex && iy == ey && iz == ez) return true;
+
+  const double dx = gx1 - gx0, dy = gy1 - gy0, dz = gz1 - gz0;
+  const int sx = (dx > 1e-12) ? 1 : (dx < -1e-12 ? -1 : 0);
+  const int sy = (dy > 1e-12) ? 1 : (dy < -1e-12 ? -1 : 0);
+  const int sz = (dz > 1e-12) ? 1 : (dz < -1e-12 ? -1 : 0);
+
+  double tmx = (sx > 0) ? ((ix + 1 - gx0) / dx) : ((sx < 0) ? ((ix - gx0) / dx) : 1e30);
+  double tmy = (sy > 0) ? ((iy + 1 - gy0) / dy) : ((sy < 0) ? ((iy - gy0) / dy) : 1e30);
+  double tmz = (sz > 0) ? ((iz + 1 - gz0) / dz) : ((sz < 0) ? ((iz - gz0) / dz) : 1e30);
+  const double tdx = (sx != 0) ? std::abs(1.0 / dx) : 1e30;
+  const double tdy = (sy != 0) ? std::abs(1.0 / dy) : 1e30;
+  const double tdz = (sz != 0) ? std::abs(1.0 / dz) : 1e30;
+
+  constexpr double kTie = 1e-9;
+  const int max_steps = std::abs(ex - ix) + std::abs(ey - iy) + std::abs(ez - iz) + 4;
+  for (int step = 0; step < max_steps; ++step) {
+    const double t_next = std::min({tmx, tmy, tmz});
+    if (t_next > 1.0 + kTie) break;
+    const bool mx = (sx != 0 && tmx <= t_next + kTie);
+    const bool my = (sy != 0 && tmy <= t_next + kTie);
+    const bool mz = (sz != 0 && tmz <= t_next + kTie);
+    // Reject diagonal pinholes where BOTH orthogonal neighbors are blocked (matches planner_astar).
+    if (mx && my && !ok(ix + sx, iy, iz) && !ok(ix, iy + sy, iz)) return false;
+    if (mx && mz && !ok(ix + sx, iy, iz) && !ok(ix, iy, iz + sz)) return false;
+    if (my && mz && !ok(ix, iy + sy, iz) && !ok(ix, iy, iz + sz)) return false;
+    if (mx) {
+      ix += sx;
+      tmx += tdx;
     }
-  };
-
-  push_t(0.0);
-  push_t(1.0);
-  for (int axis = 0; axis < 3; ++axis) {
-    if (std::abs(d[axis]) > 1e-9) {
-      double lo = std::min(a[axis], b[axis]);
-      double hi = std::max(a[axis], b[axis]);
-      int k0 = static_cast<int>(std::floor((lo - origin[axis]) * inv_res));
-      int k1 = static_cast<int>(std::ceil((hi - origin[axis]) * inv_res));
-      double inv_d = 1.0 / d[axis];
-      for (int k = k0; k <= k1; ++k) {
-        double plane = origin[axis] + k * res;
-        double t = (plane - a[axis]) * inv_d;
-        if (t > 0.0 && t < 1.0) push_t(t);
-      }
+    if (my) {
+      iy += sy;
+      tmy += tdy;
     }
-  }
-  std::sort(ts, ts + nt);
-
-  auto test_t = [&](double t) -> bool {
-    int ix = static_cast<int>(std::floor((a[0] + t * d[0] - origin[0]) * inv_res));
-    int iy = static_cast<int>(std::floor((a[1] + t * d[1] - origin[1]) * inv_res));
-    int iz = static_cast<int>(std::floor((a[2] + t * d[2] - origin[2]) * inv_res));
-    return cell_clear(grid, inflated, nx, ny, nz, ix, iy, iz, allow_unknown);
-  };
-
-  for (int i = 0; i < nt - 1; ++i) {
-    if (!test_t(0.5 * (ts[i] + ts[i + 1]))) return false;
-  }
-  for (int i = 0; i < nt; ++i) {
-    double tm = std::clamp(ts[i] - 1e-5, 0.0, 1.0);
-    double tp = std::clamp(ts[i] + 1e-5, 0.0, 1.0);
-    if (!test_t(tm) || !test_t(tp)) return false;
+    if (mz) {
+      iz += sz;
+      tmz += tdz;
+    }
+    if (!ok(ix, iy, iz)) return false;
+    if (ix == ex && iy == ey && iz == ez) return true;
   }
   return true;
 }
@@ -710,7 +694,7 @@ void occ_inflate(const float *grid, uint8_t *out, int nx, int ny, int nz, int rz
       for (int y = 0; y < ny; ++y) {
         const float *col = grid + (static_cast<size_t>(x) * ny + y) * nz;
         for (int z = 0; z < nz; ++z) {
-          if (!(col[z] > 0.7f)) continue;
+          if (!(col[z] > kOccLogOdds)) continue;
           const int z_lo = std::max(0, z - rz_eff);
           const int z_hi = std::min(nz - 1, z + rz_eff);
           for (int k = 0; k < n_offsets; ++k) {
@@ -749,7 +733,7 @@ void occ_inflate(const float *grid, uint8_t *out, int nx, int ny, int nz, int rz
       const float *col = gbase + y * nz;
       uint64_t m = 0ULL;
       for (int z = 0; z < nz; ++z)
-        m |= static_cast<uint64_t>(col[z] > 0.7f) << z;
+        m |= static_cast<uint64_t>(col[z] > kOccLogOdds) << z;
       if (!m) continue;
       any = true;
       uint64_t zd = m;
@@ -785,61 +769,47 @@ void occ_inflate(const float *grid, uint8_t *out, int nx, int ny, int nz, int rz
 }
 
 void occ_slice_2d(const float *grid, int nx, int ny, int nz, int z0, int z1, int rz, const int32_t *xy_offsets,
-                         int n_offsets, uint8_t *out_cells) {
+                  int n_offsets, uint8_t *out_cells) {
   const size_t nxy = static_cast<size_t>(nx) * ny;
   std::memset(out_cells, 0, nxy);
   if (z1 <= z0) return;
   const int z_inf_lo = std::max(0, z0 - rz);
   const int z_inf_hi = std::min(nz, z1 + rz);
 
-  int max_r = 0;
-  for (int k = 0; k < n_offsets; ++k) {
-    max_r = std::max(max_r, std::abs(xy_offsets[k * 2 + 0]));
-    max_r = std::max(max_r, std::abs(xy_offsets[k * 2 + 1]));
-  }
-  const int pnx = nx + 2 * max_r;
-  const int pny = ny + 2 * max_r;
-  thread_local std::vector<uint8_t> pad_occ;
-  thread_local std::vector<uint8_t> inf2d;
-  pad_occ.assign(static_cast<size_t>(pnx) * pny, 0);
-  inf2d.assign(nxy, 0);
-
-  bool any_occ = false;
+  thread_local std::vector<int32_t> wide_xy;
+  wide_xy.clear();
   for (int x = 0; x < nx; ++x) {
     const int base = x * ny;
-    uint8_t *pdst = &pad_occ[(x + max_r) * pny + max_r];
     for (int y = 0; y < ny; ++y) {
       const float *col = grid + (base + y) * nz;
       uint8_t is_free = 0, is_occ = 0, is_wide = 0;
       for (int z = z_inf_lo; z < z_inf_hi; ++z) {
         float v = col[z];
-        if (v > 0.7f) {
+        if (v > kOccLogOdds) {
           is_wide = 1;
           if (z >= z0 && z < z1) is_occ = 1;
-        } else if (v < -0.45f && z >= z0 && z < z1) {
+        } else if (v < kFreeLogOdds && z >= z0 && z < z1) {
           is_free = 1;
         }
       }
       if (is_wide) {
-        pdst[y] = 1;
-        any_occ = true;
+        wide_xy.push_back(x);
+        wide_xy.push_back(y);
       }
       out_cells[base + y] = is_occ ? 3 : is_free;
     }
   }
-  if (any_occ) {
+  const size_t nw = wide_xy.size();
+  for (size_t i = 0; i < nw; i += 2) {
+    const int x = wide_xy[i], y = wide_xy[i + 1];
     for (int k = 0; k < n_offsets; ++k) {
-      const int ox = max_r - xy_offsets[k * 2 + 0];
-      const int oy = max_r - xy_offsets[k * 2 + 1];
-      for (int x = 0; x < nx; ++x) {
-        const uint8_t *__restrict src = &pad_occ[(x + ox) * pny + oy];
-        uint8_t *__restrict dst = &inf2d[x * ny];
-        for (int y = 0; y < ny; ++y)
-          dst[y] |= src[y];
+      const int tx = x + xy_offsets[k * 2 + 0];
+      const int ty = y + xy_offsets[k * 2 + 1];
+      if (static_cast<unsigned>(tx) < static_cast<unsigned>(nx) &&
+          static_cast<unsigned>(ty) < static_cast<unsigned>(ny)) {
+        uint8_t &dst = out_cells[tx * ny + ty];
+        if (dst != 3) dst = 2;
       }
-    }
-    for (size_t i = 0; i < nxy; ++i) {
-      if (inf2d[i] && out_cells[i] != 3) out_cells[i] = 2;
     }
   }
 }
@@ -872,7 +842,7 @@ int occ_frontiers(const float *grid, const uint8_t *inflated, int nx, int ny, in
       int32_t *p00 = &psum[(x * py + y) * pz];
       for (int z = 0; z < rz; ++z) {
         float v = col[z];
-        uint8_t u = (v <= 0.7f && v >= -0.45f) ? 1 : 0;
+        uint8_t u = (v <= kOccLogOdds && v >= kFreeLogOdds) ? 1 : 0;
         ucol[z] = u;
         p11[z + 1] = u + p01[z + 1] + p10[z + 1] + p11[z] - p00[z + 1] - p01[z] - p10[z] + p00[z];
       }
@@ -902,7 +872,7 @@ int occ_frontiers(const float *grid, const uint8_t *inflated, int nx, int ny, in
       const float *gcol = grid + (gx * ny + gy) * nz;
       const uint8_t *icol = inflated + (gx * ny + gy) * nz;
       for (int gz = lo[2]; gz <= hi[2]; ++gz) {
-        if (!(gcol[gz] < -0.45f) || icol[gz]) continue;
+        if (!(gcol[gz] < kFreeLogOdds) || icol[gz]) continue;
         int lz = gz - oz;
         bool has_unk_nbr =
             (lx > 0 && unk[((lx - 1) * ry + ly) * rz + lz]) || (lx + 1 < rx && unk[((lx + 1) * ry + ly) * rz + lz]) ||
@@ -979,7 +949,7 @@ void map_clear2d(const float *grid, int nx, int ny, int nz, int z0, int z1, doub
       const float *col = grid + (base + y) * nz;
       bool occ = false;
       for (int z = z0; z < z1; ++z) {
-        if (col[z] > 0.7f) {
+        if (col[z] > kOccLogOdds) {
           occ = true;
           break;
         }
@@ -1130,7 +1100,7 @@ int planner_astar(const float *grid, const uint8_t *inflated, int nx, int ny, in
             if (z < z_min || z > z_max) continue;
             int idx = base + z;
             if (inflated[idx]) continue;
-            if (!allow_unk && !(grid[idx] < -0.45f)) continue;
+            if (!allow_unk && !(grid[idx] < kFreeLogOdds)) continue;
             int d2 = dx * dx + dy * dy + dz * dz;
             if (d2 < best_d2) {
               best_d2 = d2;
@@ -1240,7 +1210,7 @@ int planner_astar(const float *grid, const uint8_t *inflated, int nx, int ny, in
         continue;
       if (dy != 0 && dz != 0 && inflated[cx * yz_stride + y * nz + cz] && inflated[cx * yz_stride + cy * nz + z])
         continue;
-      bool is_free = grid[nxt] < -0.45f;
+      bool is_free = grid[nxt] < kFreeLogOdds;
       if (!allow_unknown && !is_free) continue;
       float cost = kStep[d] * (is_free ? 1.0f : unk_pen) + (dz != 0 ? 0.25f : 0.0f);
       float ng = g_cur + cost;
@@ -1284,10 +1254,10 @@ int lio_voxel_downsample(const double *pts, int n_pts, double min_range, double 
     double x = pts[i * 3 + 0], y = pts[i * 3 + 1], z = pts[i * 3 + 2];
     double r2 = x * x + y * y + z * z;
     if (!(r2 >= min_r2 && r2 <= max_r2)) continue;
-    int64_t gx = static_cast<int64_t>(x * inv_v + 1048576.0);
-    int64_t gy = static_cast<int64_t>(y * inv_v + 1048576.0);
-    int64_t gz = static_cast<int64_t>(z * inv_v + 1048576.0);
-    int64_t key = (gx << 42) | ((gy & 0x1FFFFFLL) << 21) | (gz & 0x1FFFFFLL);
+    int64_t gx = static_cast<int64_t>(std::floor(x * inv_v));
+    int64_t gy = static_cast<int64_t>(std::floor(y * inv_v));
+    int64_t gz = static_cast<int64_t>(std::floor(z * inv_v));
+    int64_t key = pack_voxel_key(gx, gy, gz);
     uint64_t h = static_cast<uint64_t>(key) * 0x9E3779B97F4A7C15ULL;
     uint32_t slot = static_cast<uint32_t>(h >> 50) & mask;
     bool dup = false;
@@ -1638,7 +1608,7 @@ int traj_first_collision(const float *grid, const uint8_t *inflated, int nx, int
       return true;
     int idx = (ix * ny + iy) * nz + iz;
     if (inflated[idx]) return true;
-    if (!allow_unknown && !(grid[idx] < -0.45f)) return true;
+    if (!allow_unknown && !(grid[idx] < kFreeLogOdds)) return true;
     return false;
   };
   int start = 0;

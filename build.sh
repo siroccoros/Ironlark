@@ -75,7 +75,6 @@ run_bg() {
 
 fail=0
 WB_INC=(-I"$WEBOTS_HOME/include/controller/c" -I"$ROOT/sensing")
-WB_LIB=(-L"$WEBOTS_HOME/lib/controller" -lController -lm)
 PLUGIN_LINK=(-Wl,--version-script="$ROOT/controllers/wbplugin.ver")
 
 # Schedule longest compile units first (LPT) capped at nproc to avoid oversubscription thrash.
@@ -89,21 +88,13 @@ run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -pthread \
   -I"$ROOT/autonomy" -I"$ROOT/sensing" -I"$ROOT/controllers" \
   -c "$ROOT/autonomy/autonomy_main.cpp" -o "$BUILD_TMP/autonomy_main.o"
 
-run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -fPIC -shared -DIRONLARK_INPROC_PLUGIN "${LINK[@]}" "${PLUGIN_LINK[@]}" "${WB_INC[@]}" \
+run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -fPIC -shared "${LINK[@]}" "${PLUGIN_LINK[@]}" "${WB_INC[@]}" \
   "$ROOT/controllers/flight_observer/flight_observer.cpp" \
   -o "$ROOT/controllers/flight_observer/flight_observer.wbplugin.so" -lm
 
-run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" "${LINK[@]}" "${WB_INC[@]}" \
-  "$ROOT/controllers/flight_observer/flight_observer.cpp" \
-  -o "$ROOT/controllers/flight_observer/flight_observer" "${WB_LIB[@]}"
-
-run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -fPIC -shared -pthread -DIRONLARK_INPROC_PLUGIN "${LINK[@]}" "${PLUGIN_LINK[@]}" "${WB_INC[@]}" \
+run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -fPIC -shared -pthread "${LINK[@]}" "${PLUGIN_LINK[@]}" "${WB_INC[@]}" \
   "$ROOT/controllers/flight_bridge/flight_bridge.cpp" \
   -o "$ROOT/controllers/flight_bridge/flight_bridge.wbplugin.so" -lm -lpthread -lrt -ldl
-
-run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -pthread "${LINK[@]}" "${WB_INC[@]}" \
-  "$ROOT/controllers/flight_bridge/flight_bridge.cpp" \
-  -o "$ROOT/controllers/flight_bridge/flight_bridge" "${WB_LIB[@]}" -lpthread -lrt
 
 run_bg "$CXX" "${COMMON[@]}" "${HIDDEN[@]}" -I"$ROOT/autonomy" \
   -c "$ROOT/autonomy/math_kernels.cpp" -o "$BUILD_TMP/math_kernels.o"
@@ -141,4 +132,4 @@ fi
 
 t1=$(date +%s%N)
 ms=$(( (t1 - t0) / 1000000 ))
-echo "build.sh: built 7 targets in ${ms} ms ($CXX)"
+echo "build.sh: built 5 targets in ${ms} ms ($CXX)"

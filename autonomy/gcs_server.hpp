@@ -152,7 +152,8 @@ inline const std::string &validate_supervisory_command(const json::Value &cmd) {
 
 struct GcsCallbacks {
   std::function<std::string()> state_json;
-  std::function<std::pair<std::string, std::string>()> map_json_and_etag;
+  // Returns true if modified (populates body_out and etag_out), false for 304 Not Modified (populates etag_out only).
+  std::function<bool(std::string_view if_none_match, std::string &body_out, std::string &etag_out)> map_response;
   std::function<bool(uint64_t after_seq, nav::CameraFrame &out)> camera_frame;
   std::function<std::string(const json::Value &cmd)> submit_command;
 };
@@ -412,9 +413,10 @@ private:
         std::string js = cbs_.state_json();
         sent_ok = send_response(c, 200, "OK", "application/json", js.data(), js.size(), "", keep_alive);
       } else if (path == "/api/map") {
-        auto [js, etag] = cbs_.map_json_and_etag();
+        std::string js, etag;
+        bool modified = cbs_.map_response(if_none_match, js, etag);
         std::string eh = "ETag: " + etag + "\r\n";
-        if (!if_none_match.empty() && if_none_match == etag) {
+        if (!modified) {
           sent_ok = send_response(c, 304, "Not Modified", "application/json", nullptr, 0, eh, keep_alive);
         } else {
           sent_ok = send_response(c, 200, "OK", "application/json", js.data(), js.size(), eh, keep_alive);

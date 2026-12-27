@@ -20,6 +20,12 @@ namespace ironlark::kernels {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kTau = 2.0 * kPi;
+constexpr float kOccLogOdds = 0.7f;
+constexpr float kFreeLogOdds = -0.45f;
+
+inline constexpr int64_t pack_voxel_key(int64_t gx, int64_t gy, int64_t gz) {
+  return ((gx + (1LL << 20)) << 42) | (((gy + (1LL << 20)) & 0x1FFFFFLL) << 21) | ((gz + (1LL << 20)) & 0x1FFFFFLL);
+}
 
 using Vec3 = std::array<double, 3>;
 using Mat3 = std::array<double, 9>;  // row-major 3x3
@@ -165,7 +171,7 @@ inline constexpr Vec3 webots_euler_to_sitl_ned(const Vec3 &rpy) {
 
 // ============================================================================
 // ============================================================================
-// O(1) Spatial-Hash 3D Index for LIO (0.65 m CSR cells, center-first shrink)
+// O(1) Spatial-Hash 3D Index for LIO (0.65 m CSR-ordered cells, center-first shrink)
 // ============================================================================
 
 struct LioTree {
@@ -179,11 +185,10 @@ struct LioTree {
     int32_t count;
   };
 
+  // Points, normals, and planar flags are stored contiguously in CSR cell order.
   std::vector<double> pts;
   std::vector<double> normals;
   std::vector<uint8_t> planar;
-  std::vector<double> cell_pts;
-  std::vector<int32_t> cell_orig;
   std::vector<Bucket> table;
   std::vector<int32_t> pt_slot;
   std::vector<int32_t> active_slots;
@@ -194,22 +199,16 @@ struct LioTree {
 
   LioTree() : table(8192, {0, 0, 0, 0}) {}
 
-  static inline int64_t cell_key(int cx, int cy, int cz) {
-    return (static_cast<int64_t>(cx + (1 << 20)) << 42) |
-           ((static_cast<int64_t>(cy + (1 << 20)) & 0x1FFFFFLL) << 21) |
-           (static_cast<int64_t>(cz + (1 << 20)) & 0x1FFFFFLL);
-  }
+  static inline int64_t cell_key(int cx, int cy, int cz) { return pack_voxel_key(cx, cy, cz); }
 
   inline uint32_t hash_key(int64_t key) const {
     return static_cast<uint32_t>((static_cast<uint64_t>(key) * 0x9E3779B97F4A7C15ULL) >> hash_shift) & hash_mask;
   }
 
   void build_index(const double *in_pts, int count);
-  void build_incremental(const double *in_pts, int count, const double *cached_normals, const uint8_t *cached_planar,
-                         const uint8_t *valid_mask);
   int query_1nn(double qx, double qy, double qz, double max_d2, double &best_d2) const;
   void query_knn(double qx, double qy, double qz, int k, int *out_idx) const;
-  void compute_normals(const uint8_t *valid_mask = nullptr);
+  void compute_normals();
 };
 
 // ============================================================================

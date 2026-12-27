@@ -272,12 +272,15 @@ def shipping_container(name, center, yaw, color_rgb, length=6.0, width=2.45, hei
     roughness but shades as a dielectric: bare-metal reflections of the ground read as black bands.
     """
     tex = f"{WEBOTS_TEXTURES}/corrugated_metal/corrugated_metal"
-    body_app = (
-        f"PBRAppearance {{ baseColor {color_rgb[0]:.2f} {color_rgb[1]:.2f} {color_rgb[2]:.2f} "
-        f'baseColorMap ImageTexture {{ url "{tex}_base_color.jpg" }} '
-        f'roughnessMap ImageTexture {{ url "{tex}_roughness.jpg" }} metalness 0 '
-        f'normalMap ImageTexture {{ url "{tex}_normal.jpg" }} '
-        f"textureTransform TextureTransform {{ scale 2.5 1.2 }} }}"
+    body_app = pbr(
+        "",
+        texture=f"{tex}_base_color.jpg",
+        normal=f"{tex}_normal.jpg",
+        roughness_map=f"{tex}_roughness.jpg",
+        color=color_rgb,
+        scale=(2.5, 1.2),
+        roughness=1.0,
+        metalness=0.0,
     )
     trim = tuple(c * 0.62 for c in color_rgb)
     trim_app = pbr("", color=trim, roughness=0.62)

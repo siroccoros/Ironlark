@@ -151,12 +151,8 @@ private:
   struct SubmapCell {
     int64_t key;
     double sx, sy, sz;
-    double nx, ny, nz;
     int count;
-    uint32_t queued_gen;
     uint8_t occupied;
-    uint8_t planar;
-    uint8_t norm_valid;
   };
 
   struct SubmapTable {
@@ -184,16 +180,6 @@ private:
       slots.swap(next);
     }
 
-    SubmapCell *find(int64_t key) {
-      const uint32_t mask = static_cast<uint32_t>(slots.size() - 1);
-      uint32_t i = hash_k(key, mask);
-      while (slots[i].occupied) {
-        if (slots[i].key == key) return &slots[i];
-        i = (i + 1) & mask;
-      }
-      return nullptr;
-    }
-
     SubmapCell *insert_or_find(int64_t key, bool &inserted) {
       if ((size + 1) * 10 >= slots.size() * 7) rehash(slots.size() * 2);
       const uint32_t mask = static_cast<uint32_t>(slots.size() - 1);
@@ -213,14 +199,8 @@ private:
     }
   };
 
-  static int64_t pack_key(int64_t gx, int64_t gy, int64_t gz) {
-    return ((gx + (1LL << 20)) << 42) | (((gy + (1LL << 20)) & 0x1FFFFFLL) << 21) | ((gz + (1LL << 20)) & 0x1FFFFFLL);
-  }
-
   void insert_submap_body(const double *scan_body, int n_scan, const Mat3 &R_cur, const Vec3 &p_cur) {
     const double inv_v = 1.0 / map_voxel;
-    changed_cells_.clear();
-    const uint32_t qgen = ++insert_gen_;
     for (int i = 0; i < n_scan; ++i) {
       double bx = scan_body[i * 3 + 0], by = scan_body[i * 3 + 1], bz = scan_body[i * 3 + 2];
       double wx = R_cur[0] * bx + R_cur[1] * by + R_cur[2] * bz + p_cur[0];
@@ -229,29 +209,19 @@ private:
       int64_t gx = static_cast<int64_t>(std::floor(wx * inv_v));
       int64_t gy = static_cast<int64_t>(std::floor(wy * inv_v));
       int64_t gz = static_cast<int64_t>(std::floor(wz * inv_v));
-      int64_t key = pack_key(gx, gy, gz);
+      int64_t key = kernels::pack_voxel_key(gx, gy, gz);
       bool inserted = false;
       SubmapCell *cell = submap_.insert_or_find(key, inserted);
       if (inserted) {
         cell->sx = wx;
         cell->sy = wy;
         cell->sz = wz;
-        cell->nx = cell->ny = cell->nz = 0.0;
         cell->count = 1;
-        cell->planar = 0;
-        cell->norm_valid = 0;
-        cell->queued_gen = qgen;
-        changed_cells_.push_back({gx, gy, gz});
       } else if (cell->count < 16) {
         cell->sx += wx;
         cell->sy += wy;
         cell->sz += wz;
         cell->count += 1;
-        cell->norm_valid = 0;
-        if (cell->queued_gen != qgen) {
-          cell->queued_gen = qgen;
-          changed_cells_.push_back({gx, gy, gz});
-        }
       }
     }
 
@@ -277,70 +247,28 @@ private:
       }
     }
 
-    // Invalidate cached normals for modified cells and their +/-2 voxel neighborhood (~1.0 m).
-    for (const auto &c : changed_cells_) {
-      for (int64_t dx = -2; dx <= 2; ++dx)
-        for (int64_t dy = -2; dy <= 2; ++dy)
-          for (int64_t dz = -2; dz <= 2; ++dz) {
-            if (SubmapCell *nb = submap_.find(pack_key(c[0] + dx, c[1] + dy, c[2] + dz))) nb->norm_valid = 0;
-          }
-    }
-
     map_pts_.clear();
-    map_slots_.clear();
-    map_normals_.clear();
-    map_planar_.clear();
-    map_valid_.clear();
-    const size_t sz = submap_.size;
-    map_pts_.reserve(sz * 3);
-    map_slots_.reserve(sz);
-    map_normals_.reserve(sz * 3);
-    map_planar_.reserve(sz);
-    map_valid_.reserve(sz);
-    for (uint32_t si = 0; si < submap_.slots.size(); ++si) {
-      const auto &c = submap_.slots[si];
+    map_pts_.reserve(submap_.size * 3);
+    for (const auto &c : submap_.slots) {
       if (!c.occupied) continue;
       double inv_c = 1.0 / static_cast<double>(c.count);
       map_pts_.push_back(c.sx * inv_c);
       map_pts_.push_back(c.sy * inv_c);
       map_pts_.push_back(c.sz * inv_c);
-      map_slots_.push_back(si);
-      map_normals_.push_back(c.nx);
-      map_normals_.push_back(c.ny);
-      map_normals_.push_back(c.nz);
-      map_planar_.push_back(c.planar);
-      map_valid_.push_back(c.norm_valid);
     }
     map_dirty_ = true;
   }
 
   void rebuild_tree_if_dirty() {
     if (!map_dirty_) return;
-    const int n = static_cast<int>(map_pts_.size() / 3);
-    tree_.build_incremental(map_pts_.data(), n, map_normals_.data(), map_planar_.data(), map_valid_.data());
-    // Write back freshly computed normals directly by slot index (O(1), zero hash probes).
-    for (int i = 0; i < n; ++i) {
-      if (!map_valid_[i]) {
-        auto &cell = submap_.slots[map_slots_[i]];
-        cell.nx = tree_.normals[static_cast<size_t>(i) * 3 + 0];
-        cell.ny = tree_.normals[static_cast<size_t>(i) * 3 + 1];
-        cell.nz = tree_.normals[static_cast<size_t>(i) * 3 + 2];
-        cell.planar = tree_.planar[i];
-        cell.norm_valid = 1;
-      }
-    }
+    tree_.build_index(map_pts_.data(), static_cast<int>(map_pts_.size() / 3));
+    tree_.compute_normals();
     map_dirty_ = false;
   }
 
   SubmapTable submap_;
-  uint32_t insert_gen_ = 0;
   std::vector<SubmapCell> kept_;
-  std::vector<std::array<int64_t, 3>> changed_cells_;
   std::vector<double> map_pts_;
-  std::vector<uint32_t> map_slots_;
-  std::vector<double> map_normals_;
-  std::vector<uint8_t> map_planar_;
-  std::vector<uint8_t> map_valid_;
   std::vector<double> scan_buf_;
   kernels::LioTree tree_;
   bool map_dirty_ = true;
@@ -510,7 +438,7 @@ public:
       for (int y = lo[1]; y <= hi[1]; ++y) {
         const float *col = grid.data() + (x * ny + y) * nz;
         for (int z = lo[2]; z <= hi[2]; ++z)
-          if (col[z] < -0.45f) ++count;
+          if (col[z] < kernels::kFreeLogOdds) ++count;
       }
     return static_cast<double>(count) * (resolution * resolution * resolution);
   }
@@ -642,6 +570,8 @@ public:
     return {snap.p[0] + snap.v[0] * dt + off[0], snap.p[1] + snap.v[1] * dt + off[1],
             snap.p[2] + snap.v[2] * dt + off[2]};
   }
+
+  uint64_t map_generation() const { return map_gen_.load(std::memory_order_acquire); }
 
   void map_snapshot_into(OccupancyMap &dst) const {
     std::lock_guard<std::mutex> lk(map_mu_);
@@ -800,6 +730,7 @@ private:
           std::lock_guard<std::mutex> mlk(map_mu_);
           occ_map_.update_body(sensor_pos, R, p_nav, pts_body.data(), n, 3, 26.0, 4);
         }
+        map_gen_.fetch_add(1, std::memory_order_release);
       }
 
       shm_.notify_lidar_done(static_cast<int64_t>(std::llround(stamp * 1000.0)));
@@ -824,6 +755,7 @@ private:
 
   mutable std::mutex map_mu_;
   OccupancyMap occ_map_;
+  std::atomic<uint64_t> map_gen_{0};
 
   mutable std::mutex latest_mu_;
   PerceptionSnapshot latest_;

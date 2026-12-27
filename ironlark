@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
+from tools import build_sitl  # noqa: E402
 from tools.build_sitl import COMMIT  # noqa: E402
 from worlds import generate, textures  # noqa: E402
 
@@ -51,24 +52,11 @@ def webots_home():
 
 
 def is_ironlark_webots(home):
-    if (home / "tools/build.py").is_file():
-        return True
-    wb = home / "bin/webots-bin"
-    return wb.is_file() and b"--gpu-offscreen" in wb.read_bytes()
+    return (home / "include/controller/c/webots/inproc.h").is_file()
 
 
 def sitl_ready():
-    stamp_path = ARDUPILOT_DIR / "build-stamp.json"
-    if not (ARDUCOPTER.is_file() and os.access(ARDUCOPTER, os.X_OK) and stamp_path.is_file()):
-        return False
-    if not (ARDUPILOT_DIR / "default_params/copter.parm").is_file():
-        return False
-    try:
-        stamp = json.loads(stamp_path.read_text())
-    except ValueError:
-        return False
-    patch_sha = hashlib.sha256((ROOT / "config/ardupilot-webots-clock.patch").read_bytes()).hexdigest()
-    return stamp.get("commit") == COMMIT and stamp.get("patch_sha256") == patch_sha
+    return build_sitl.is_ready()
 
 
 def sitl_id():
@@ -119,16 +107,16 @@ def doctor(overview=True, need_sensing=False):
     home = webots_home()
     checks = {
         "Native ArduPilot SITL": sitl_ready(),
-        "Webots executable": (home / "webots").is_file() and os.access(home / "webots", os.X_OK),
+        "Webots (ironlark-webots)": (home / "webots").is_file()
+        and os.access(home / "webots", os.X_OK)
+        and is_ironlark_webots(home),
         "Webots R2025a": (home / "resources/version.txt").is_file()
         and (home / "resources/version.txt").read_text().strip() == "R2025a",
         "Python environment": venv_python().is_file(),
         "ArduPilot Webots assets": (CACHE / "Webots_Python/protos/Iris.proto").is_file(),
         "Pinned bridge version": (CACHE / "ardupilot-commit").is_file()
         and (CACHE / "ardupilot-commit").read_text().strip() == COMMIT,
-        "Native controllers": (ROOT / "controllers/flight_bridge/flight_bridge").is_file()
-        and (ROOT / "controllers/flight_bridge/flight_bridge.wbplugin.so").is_file()
-        and (ROOT / "controllers/flight_observer/flight_observer").is_file()
+        "Native in-process plugins": (ROOT / "controllers/flight_bridge/flight_bridge.wbplugin.so").is_file()
         and (ROOT / "controllers/flight_observer/flight_observer.wbplugin.so").is_file(),
     }
     if need_sensing:
@@ -492,7 +480,6 @@ def flight(
                     time.sleep(0.1)
 
                 if autonomy and not interactive:
-                    (run / "mission-done").touch()
                     verdict = subprocess.run([py, str(ROOT / "tests/mission_eval.py"), "--judge", str(run)], env=env)
                     if mission.returncode or verdict.returncode:
                         raise RuntimeError(f"Autonomous mission check failed. Inspect {run}.")
@@ -527,7 +514,6 @@ def flight(
                     print(f"Sensing shutdown: {error}", file=sys.stderr)
                 raise
             finally:
-                (run / "mission-done").touch()
                 stop_process(mission)
                 if recorder is not None and recorder.poll() is None:
                     stop_process(recorder)
@@ -544,9 +530,9 @@ def gate(argv):
     res = subprocess.run([str(bin_path), *argv])
     if res.returncode != 0:
         sys.exit(res.returncode)
-    # Run world/evaluator Python checks on default fast gate and --all (skip on --dump or pure --flight/--record-smoke)
-    skip_py = any(a in argv for a in ("--dump", "--flight", "--record-smoke", "--world")) and "--all" not in argv
-    if not skip_py:
+    # Run world/evaluator Python checks only for fast/all/default gate runs (not --dump/--verify-checks/--check-monotone/--ratchet/--flight/--record-smoke)
+    run_py = (not argv) or any(a in argv for a in ("--fast", "--all"))
+    if run_py:
         py = str(venv_python()) if venv_python().is_file() else sys.executable
         py_res = subprocess.run([py, "-m", "unittest", "tests/test_checks.py"], cwd=str(ROOT))
         if py_res.returncode != 0:
