@@ -373,7 +373,7 @@ struct ScenePrim {
   Vec3 size{0.0, 0.0, 0.0};  // Box: (sx, sy, sz); Cylinder/Capsule: (radius, height, 0); Sphere: (radius, 0, 0)
 };
 
-template <typename OnPrim, typename OnSkip = void (*)(const std::string &), typename OnExtra = void (*)(WbNodeRef)>
+template <typename OnPrim, typename OnSkip, typename OnExtra>
 void walk_world_primitives(const std::set<std::string> &skip_defs, OnPrim &&on_prim, OnSkip &&on_skip,
                            OnExtra &&on_extra) {
   auto geom = [&](auto &self, WbNodeRef node, const Transform3 &T, const std::string &owner) -> void {
@@ -412,13 +412,17 @@ void walk_world_primitives(const std::set<std::string> &skip_defs, OnPrim &&on_p
         on_prim(ScenePrim{ScenePrim::Box, owner, T, {sz[0], sz[1], sz[2]}});
       }
     } else if (kind == "Cylinder" || kind == "Capsule") {
-      double r = wb_supervisor_field_get_sf_float(get_node_field(node, "radius"));
-      double h = wb_supervisor_field_get_sf_float(get_node_field(node, "height"));
-      if (kind == "Capsule") h += 2.0 * r;
-      on_prim(ScenePrim{ScenePrim::Cylinder, owner, T, {r, h, 0.0}});
+      WbFieldRef rf = get_node_field(node, "radius");
+      WbFieldRef hf = get_node_field(node, "height");
+      if (rf && hf) {
+        double r = wb_supervisor_field_get_sf_float(rf);
+        double h = wb_supervisor_field_get_sf_float(hf);
+        if (kind == "Capsule") h += 2.0 * r;
+        on_prim(ScenePrim{ScenePrim::Cylinder, owner, T, {r, h, 0.0}});
+      }
     } else if (kind == "Sphere") {
-      double r = wb_supervisor_field_get_sf_float(get_node_field(node, "radius"));
-      on_prim(ScenePrim{ScenePrim::Sphere, owner, T, {r, 0.0, 0.0}});
+      WbFieldRef rf = get_node_field(node, "radius");
+      if (rf) on_prim(ScenePrim{ScenePrim::Sphere, owner, T, {wb_supervisor_field_get_sf_float(rf), 0.0, 0.0}});
     } else {
       on_skip(kind);
     }
@@ -428,7 +432,7 @@ void walk_world_primitives(const std::set<std::string> &skip_defs, OnPrim &&on_p
     if (!node) return;
     const char *def_c = wb_supervisor_node_get_def(node);
     if (def_c && *def_c && skip_defs.count(def_c)) return;
-    on_extra(node);
+    if (on_extra(node)) return;
     const char *base_c = wb_supervisor_node_get_base_type_name(node);
     if (!base_c) return;
     std::string base(base_c);
@@ -511,7 +515,7 @@ void export_collision_geometry_json(const std::set<std::string> &skip_defs, std:
           prims.push_back('}');
         }
       },
-      [&](const std::string &kind) { skipped[kind]++; }, [](WbNodeRef) {});
+      [&](const std::string &kind) { skipped[kind]++; }, [](WbNodeRef) { return false; });
 
   out.clear();
   out.reserve(prims.size() + 256);
@@ -551,14 +555,16 @@ std::vector<Aabb> extract_obstacle_aabbs(double pad = 0.38) {
           push_obb(p.T, 2.0 * p.size[0], 2.0 * p.size[0], 2.0 * p.size[0]);
       },
       [](const std::string &) {},
-      [&](WbNodeRef node) {
+      [&](WbNodeRef node) -> bool {
         const char *t = wb_supervisor_node_get_type_name(node);
-        if (!t) return;
+        if (!t) return false;
         if (std::strcmp(t, "Pine") == 0 || std::strcmp(t, "Oak") == 0 || std::strcmp(t, "Cypress") == 0) {
           const double *pos = wb_supervisor_node_get_position(node);
           double r = (std::strcmp(t, "Oak") == 0) ? 1.6 : 1.2;
           boxes.push_back({pos[0] - r, pos[0] + r, pos[1] - r, pos[1] + r, pos[2], pos[2] + 9.0});
+          return true;
         }
+        return false;
       });
   return boxes;
 }
@@ -761,11 +767,10 @@ public:
       dx_ = wb_supervisor_field_get_sf_float(wb_supervisor_node_get_field(grid, "xSpacing"));
       dy_ = wb_supervisor_field_get_sf_float(wb_supervisor_node_get_field(grid, "ySpacing"));
       field_ = wb_supervisor_node_get_field(grid, "height");
-      if (nx_ > 0 && ny_ > 0) cache_.assign(static_cast<size_t>(nx_) * ny_, std::numeric_limits<double>::quiet_NaN());
     }
   }
 
-  double floor(double x, double y) {
+  double floor(double x, double y) const {
     constexpr double clearance = 0.2;
     if (!field_) return clearance;
     double u = (x - x0_) / dx_, v = (y - y0_) / dy_;
@@ -774,8 +779,10 @@ public:
     int idx = iv * nx_ + iu;
     u -= iu;
     v -= iv;
-    double a = height(idx), b = height(idx + 1);
-    double c = height(idx + nx_), d = height(idx + nx_ + 1);
+    double a = wb_supervisor_field_get_mf_float(field_, idx);
+    double b = wb_supervisor_field_get_mf_float(field_, idx + 1);
+    double c = wb_supervisor_field_get_mf_float(field_, idx + nx_);
+    double d = wb_supervisor_field_get_mf_float(field_, idx + nx_ + 1);
     double cross = d - b - c + a;
     double w = (cross >= 0.0) ? std::min(u, v) : std::max(0.0, u + v - 1.0);
     double h = a + (b - a) * u + (c - a) * v + cross * w;
@@ -783,15 +790,9 @@ public:
   }
 
 private:
-  double height(int idx) {
-    double &slot = cache_[static_cast<size_t>(idx)];
-    if (std::isnan(slot)) slot = wb_supervisor_field_get_mf_float(field_, idx);
-    return slot;
-  }
   double x0_ = 0.0, y0_ = 0.0, dx_ = 1.0, dy_ = 1.0;
   int nx_ = 0, ny_ = 0;
   WbFieldRef field_ = nullptr;
-  std::vector<double> cache_;
 };
 
 std::array<double, 3> spherical(const Vec3 &eye, const Vec3 &centre) {
@@ -806,8 +807,6 @@ Vec3 orbit_eye(const Vec3 &pos, double az, double el, double radius) {
 
 class SmartCamera {
 public:
-  static constexpr double kReach = 6.5;
-
   SmartCamera(const std::vector<Box3> &interiors, double step_s)
       : interiors_(interiors), boxes_(extract_obstacle_aabbs()), k_(step_s / 0.010) {
     view_ = wb_supervisor_node_get_from_def("IRONLARK_VIEW");
@@ -891,21 +890,6 @@ private:
     return {x - dist * fx + shoulder * rx, y - dist * fy + shoulder * ry, std::max(0.55, ez)};
   }
 
-  const std::vector<Aabb> &obstacles_near(double x, double y, double z) {
-    if (!has_near_ || std::abs(x - near_centre_[0]) > 1.0 || std::abs(y - near_centre_[1]) > 1.0 ||
-        std::abs(z - near_centre_[2]) > 1.0) {
-      double r = kReach + 1.0;
-      near_centre_ = {x, y, z};
-      has_near_ = true;
-      near_boxes_.clear();
-      for (const auto &b : boxes_) {
-        if (b.x0 - r <= x && x <= b.x1 + r && b.y0 - r <= y && y <= b.y1 + r && b.z0 - r <= z && z <= b.z1 + r)
-          near_boxes_.push_back(b);
-      }
-    }
-    return near_boxes_;
-  }
-
   const Box3 *nearest_interior(double x, double y, double margin = 3.6) const {
     for (const auto &b : interiors_) {
       if (b.x0 - margin <= x && x <= b.x1 + margin && b.y0 - margin <= y && y <= b.y1 + margin) return &b;
@@ -967,8 +951,7 @@ private:
 
   void avoid_walls(const Vec3 &pos) {
     double d = vec3_dist(pos, eye_);
-    const auto &boxes = (d <= kReach) ? obstacles_near(pos[0], pos[1], pos[2]) : boxes_;
-    double hit = arm_clearance(pos, eye_, boxes);
+    double hit = arm_clearance(pos, eye_, boxes_);
     if (hit < 1.0 && d > 0.45) {
       double s = std::max(0.45 / d, hit);
       for (int i = 0; i < 3; ++i)
@@ -1042,13 +1025,12 @@ private:
         look = 2.1 * (1.0 - b) + 1.5 * b;
       }
       Vec3 anchor{x, y, z + 0.14};
-      const auto &boxes = obstacles_near(x, y, z);
       Vec3 cand = arm_point(x, y, z, cam_yaw_, dist, height, shoulder);
-      double t_best = arm_clearance(anchor, cand, boxes);
+      double t_best = arm_clearance(anchor, cand, boxes_);
       if (t_best < 0.96) {
         for (double dyaw : {-0.42, 0.42}) {
           Vec3 alt = arm_point(x, y, z, cam_yaw_ + dyaw, dist, height * 0.9, 0.0);
-          double t_alt = arm_clearance(anchor, alt, boxes);
+          double t_alt = arm_clearance(anchor, alt, boxes_);
           if (t_alt > t_best + 0.18) {
             cand = alt;
             t_best = t_alt;
@@ -1093,9 +1075,6 @@ private:
   std::vector<Box3> interiors_;
   const Box3 *active_interior_ = nullptr;
   std::vector<Aabb> boxes_;
-  std::vector<Aabb> near_boxes_;
-  Vec3 near_centre_{0.0, 0.0, 0.0};
-  bool has_near_ = false;
   double k_ = 1.0;
   int mode_ = 0;  // 0=chase, 1=tail, 2=overview, 3=free
   bool has_eye_ = false;

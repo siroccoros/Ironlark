@@ -154,16 +154,18 @@ public:
                  std::vector<double> &out_pts) {
     std::unique_lock<std::mutex> lk(lidar_mu_);
     bool ok = lidar_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
-      return lidar_seq_ != after_seq || consumers_stop_.load(std::memory_order_acquire) ||
+      return (lidar_seq_ != after_seq && lidar_count_ > 0) || consumers_stop_.load(std::memory_order_acquire) ||
              stop_.load(std::memory_order_acquire);
     });
     if (consumers_stop_.load(std::memory_order_acquire) || stop_.load(std::memory_order_acquire)) return -1;
-    if (!ok || lidar_seq_ == after_seq) return 0;
+    if (!ok || lidar_seq_ == after_seq || lidar_count_ <= 0) return 0;
+    int count = lidar_count_;
+    lidar_count_ = 0;
     out_seq = lidar_seq_;
     out_stamp = lidar_stamp_;
     out_recv_lag = lidar_recv_lag_;
     out_pts.swap(lidar_pts_);
-    return lidar_count_;
+    return count;
   }
 
   bool wait_camera(uint64_t after_seq, uint64_t &out_seq, int &out_w, int &out_h, int64_t &out_recv_ms,
@@ -189,7 +191,7 @@ private:
       }
       lidar_cv_.notify_all();
       imu_cv_.notify_all();
-        return;
+      return;
     }
 
     {

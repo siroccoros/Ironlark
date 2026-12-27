@@ -6,7 +6,6 @@ steel trusses, shipping containers, pallet racking, and timber mine arches) for 
 environments at smooth 60 FPS on integrated / entry-level GPUs.
 """
 
-import functools
 import math
 import random
 from dataclasses import dataclass
@@ -198,16 +197,15 @@ def cyl_solid(name, center, radius, height, appearance, rot=None, collide=True, 
     return StaticPart(name, center, pose, shape, f"Cylinder {{ {dims} }}" if collide else "")
 
 
-@functools.lru_cache(maxsize=32)
 def _rim_phases(seed):
     rng = random.Random(seed + 101)
     return rng.uniform(0, 6.28), rng.uniform(0, 6.28), rng.uniform(0, 6.28)
 
 
-def rim_height(x, y, inner_box, max_height, seed=7, style="alpine"):
+def rim_height(x, y, inner_box, max_height, seed=7, style="alpine", phases=None):
     """Height (m) of the terrain_rim surface at (x, y): -0.08 inside inner_box (under the ground)."""
     x_min, x_max, y_min, y_max = inner_box
-    ph1, ph2, ph3 = _rim_phases(seed)
+    ph1, ph2, ph3 = _rim_phases(seed) if phases is None else phases
     # Distance outside the playable rectangle.
     ox = max(0.0, x_min - x, x - x_max)
     oy = max(0.0, y_min - y, y - y_max)
@@ -239,8 +237,9 @@ def terrain_rim(name, inner_box, outer_half, max_height, appearance, seed=7, sty
     x0, y0 = -outer_half, -outer_half
     dx = (2.0 * outer_half) / (nx - 1)
     dy = (2.0 * outer_half) / (ny - 1)
+    phases = _rim_phases(seed)
     heights = [
-        round(rim_height(x0 + i * dx, y0 + j * dy, inner_box, max_height, seed, style), 2)
+        round(rim_height(x0 + i * dx, y0 + j * dy, inner_box, max_height, seed, style, phases=phases), 2)
         for j in range(ny)
         for i in range(nx)
     ]

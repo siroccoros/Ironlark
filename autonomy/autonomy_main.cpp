@@ -609,7 +609,6 @@ public:
       if (!relaxed_ready) {
         map_buf_->relaxed_into(*relaxed_buf_);
         relaxed_buf_->inflated_obstacles();
-        r_view_.invalidate_cache();
         relaxed_ready = true;
       }
     };
@@ -688,7 +687,6 @@ public:
       if (new_scan) {
         perception_.map_snapshot_into(*map_buf_);
         map_buf_->inflated_obstacles();
-        view_.invalidate_cache();
         relaxed_ready = false;
         has_view = true;
         view_scans = snap.scans;
@@ -810,12 +808,10 @@ public:
       std::optional<Vec3> target;
       bool target_relaxed = false;
       bool target_allow_unk = false;
-      {
       Vec3 pos = perception_.nav_pos();
       perception_.map_snapshot_into(*map_buf_);
       auto &snap = *map_buf_;
       snap.inflated_obstacles();
-      view_.invalidate_cache();
       auto cands = snap.frontiers(bounds, pos, visited, 3.2);
       set_active_frontiers(cands);
 
@@ -911,7 +907,6 @@ public:
             break;
           }
         }
-      }
       }
       if (!target) break;
 
