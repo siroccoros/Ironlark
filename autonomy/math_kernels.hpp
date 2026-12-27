@@ -230,19 +230,19 @@ int planner_line_is_clear(const float *grid, const uint8_t *inflated, int nx, in
 int planner_shortcut(const float *grid, const uint8_t *inflated, int nx, int ny, int nz, const double origin[3],
                      double res, const double *waypoints, int n_wp, int allow_unknown, double *out_pts, int max_out);
 int planner_astar(const float *grid, const uint8_t *inflated, int nx, int ny, int nz, const double origin[3],
-                  double res, const double start[3], const double goal[3], double z_lo, double z_hi,
-                  int allow_unknown, double unknown_penalty, int max_expansions, double *out_pts, int max_out);
+                  double res, const double start[3], const double goal[3], double z_lo, double z_hi, int allow_unknown,
+                  double unknown_penalty, int max_expansions, double *out_pts, int max_out);
 int lio_voxel_downsample(const double *pts, int n_pts, double min_range, double max_range, double voxel_size,
                          const double R_prior[9], double pz, int max_scan_pts, double *out_pts);
-void lio_icp_solve(const LioTree &tree, const double *scan, int n_scan, double p_io[3], double R_io[9],
-                   double max_corr, double huber_delta, int max_iters, int *out_inliers, double *out_rmse,
-                   double *out_min_eig, double *out_xy_min_eig);
-int traj_speed_profile(const double *s_grid, const double *v_lim, const double *kappa, int n_grid, double v0,
-                       double a0, double a_acc, double a_brake, double jerk, double dt, double ds_nom,
-                       double *out_s, double *out_v, double *out_a, int max_steps);
-int traj_yaw_profile(const double *heading, int n_heading, double yaw0, double rate0, double yaw_rate,
-                     double yaw_acc, double dt, double *out_y, double *out_w, int max_steps);
-int traj_first_collision(const float *grid, const uint8_t *inflated, int nx, int ny, int nz,
-                         const double origin[3], double res, const double *pts, int n_pts, int allow_unknown);
+void lio_icp_solve(const LioTree &tree, const double *scan, int n_scan, double p_io[3], double R_io[9], double max_corr,
+                   double huber_delta, int max_iters, int *out_inliers, double *out_rmse, double *out_min_eig,
+                   double *out_xy_min_eig);
+int traj_speed_profile(const double *s_grid, const double *v_lim, const double *kappa, int n_grid, double v0, double a0,
+                       double a_acc, double a_brake, double jerk, double dt, double ds_nom, double *out_s,
+                       double *out_v, double *out_a, int max_steps);
+int traj_yaw_profile(const double *heading, int n_heading, double yaw0, double rate0, double yaw_rate, double yaw_acc,
+                     double dt, double *out_y, double *out_w, int max_steps);
+int traj_first_collision(const float *grid, const uint8_t *inflated, int nx, int ny, int nz, const double origin[3],
+                         double res, const double *pts, int n_pts, int allow_unknown);
 
 }  // namespace ironlark::kernels

@@ -1099,8 +1099,7 @@ std::vector<Box3> parse_boxes(const ironlark::json::Value &meta, const char *lis
     const auto &y = b["y"];
     const auto &z = b["z"];
     if (x.size() >= 2 && y.size() >= 2 && z.size() >= 2)
-      out.push_back(
-          {x[0].num_or(), x[1].num_or(), y[0].num_or(), y[1].num_or(), z[0].num_or(), z[1].num_or()});
+      out.push_back({x[0].num_or(), x[1].num_or(), y[0].num_or(), y[1].num_or(), z[0].num_or(), z[1].num_or()});
   };
   if (meta.has(list_key) && meta[list_key].is_arr() && meta[list_key].size() > 0) {
     for (size_t i = 0; i < meta[list_key].size(); ++i)

@@ -848,12 +848,12 @@ public:
 
     {
       WireReqDataStream req{10, conn_.target_system, conn_.target_component, MAV_DATA_STREAM_ALL, 1};
-        conn_.send_v1(66, &req, sizeof(req));
+      conn_.send_v1(66, &req, sizeof(req));
     }
     {
       WireParamRequestRead pr{-1, conn_.target_system, conn_.target_component, {}};
       std::memcpy(pr.param_id, "AHRS_EKF_TYPE", 13);
-        conn_.send_v1(20, &pr, sizeof(pr));
+      conn_.send_v1(20, &pr, sizeof(pr));
     }
     MavMsg est = wait(
         "AHRS_EKF_TYPE", [](const MavMsg &m) { return m.msgid == 22 && m.param_id_str() == "AHRS_EKF_TYPE"; }, 45.0);
@@ -941,7 +941,7 @@ public:
     uint64_t since = cursor();
     {
       WireCommandLong cl{p[0], p[1], p[2], p[3], p[4], p[5], p[6], cmd, conn_.target_system, conn_.target_component, 0};
-        conn_.send_v1(76, &cl, sizeof(cl));
+      conn_.send_v1(76, &cl, sizeof(cl));
     }
     MavMsg ack = wait(
         "ACK " + std::to_string(cmd), [cmd](const MavMsg &m) { return m.msgid == 77 && m.u.ack.command == cmd; }, 10.0,
@@ -1060,7 +1060,7 @@ public:
                          static_cast<float>(rpy[1]),
                          static_cast<float>(rpy[2])};
     {
-        conn_.send_v1(102, &vpe, sizeof(vpe));
+      conn_.send_v1(102, &vpe, sizeof(vpe));
     }
     vision_sent_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -1071,7 +1071,7 @@ public:
       WireCommandLong cl{
           static_cast<float>(source_set), 0, 0, 0, 0, 0, 0, MAV_CMD_SET_EKF_SOURCE_SET, conn_.target_system,
           conn_.target_component,         0};
-        conn_.send_v1(76, &cl, sizeof(cl));
+      conn_.send_v1(76, &cl, sizeof(cl));
     }
     ekf_source_.store(source_set, std::memory_order_release);
     {
@@ -1158,7 +1158,7 @@ private:
     double now = monotonic_sec();
     if (now - last_heartbeat_ >= 1.0) {
       WireHeartbeat hb{0, MAV_TYPE_GCS, MAV_AUTOPILOT_INVALID, 0, 0, 3};
-        conn_.send_v1(0, &hb, sizeof(hb));
+      conn_.send_v1(0, &hb, sizeof(hb));
       last_heartbeat_ = now;
     }
   }
@@ -1277,7 +1277,8 @@ private:
     if (clock_offsets_.empty()) return std::nullopt;
     double buf[64];
     size_t n = std::min<size_t>(clock_offsets_.size(), 64);
-    for (size_t i = 0; i < n; ++i) buf[i] = clock_offsets_[i];
+    for (size_t i = 0; i < n; ++i)
+      buf[i] = clock_offsets_[i];
     size_t mid = n / 2;
     std::nth_element(buf, buf + mid, buf + n);
     return buf[mid];
