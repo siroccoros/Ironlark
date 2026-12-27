@@ -48,10 +48,11 @@ jobs:
         run: ./build.sh
 
       - name: Enforce monotone budgets.json ratchet vs base
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
         run: |
-          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
-          git show "${{ github.event.pull_request.base.sha }}:budgets.json" > /tmp/base-budgets.json
+          BASE_SHA="${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}"
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git show "$BASE_SHA:budgets.json" > /tmp/base-budgets.json
           ./tools/ironlark-gate --check-monotone /tmp/base-budgets.json
 
       - name: Run C++20 fast gate (ELF64, firewall, unit tests, fuzzers, microbenchmarks)

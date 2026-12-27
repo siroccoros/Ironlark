@@ -269,17 +269,17 @@ const C = {
   text2: CSS.getPropertyValue('--text-2').trim(), mapBg: CSS.getPropertyValue('--map-bg').trim(),
   mono: CSS.getPropertyValue('--mono').trim(), ui: CSS.getPropertyValue('--ui').trim(),
 };
-// Occupancy cell codes from gcs.py: 0 unknown, 1 free, 2 inflated margin, 3 occupied. Packed little-endian ABGR.
+// Occupancy cell codes from autonomy: 0 unknown, 1 free, 2 inflated margin, 3 occupied. Packed little-endian ABGR.
 const rgba = (r, g, b) => (255 << 24 | b << 16 | g << 8 | r) >>> 0;
 const PALETTE = new Uint32Array([rgba(16,23,29), rgba(42,60,70), rgba(80,64,55), rgba(208,219,225)]);
-const HOME = [0, 0];
+let HOME = [0, 0];
 const MISSION_STEPS = ['OUTDOOR_TRANSIT', 'ENTERING_INTERIOR', 'EXPLORING_INTERIOR', 'EXITING_INTERIOR', 'RETURNING_HOME', 'LANDING', 'COMPLETED'];
 const PHASE_LABEL = {
   INIT: 'Initialising', STANDBY: 'Standby', HOLDING: 'Holding position', GOTO: 'Flying to point',
   TRANSIT_TO_REGION: 'Transit to area', EXPLORING_REGION: 'Exploring area', EXPLORE_FRONTIER: 'Exploring frontier',
   OUTDOOR_TRANSIT: 'Outdoor transit', ENTERING_INTERIOR: 'Entering interior', EXPLORING_INTERIOR: 'Exploring interior',
   EXITING_INTERIOR: 'Exiting interior', RETURNING_HOME: 'Returning home', LANDING: 'Landing',
-  COMPLETED: 'Mission complete', FAILED: 'Failed',
+  COMPLETED: 'Mission complete', FAILED: 'Failed', CMD_ERROR: 'Command error',
 };
 const GPS_FIX = ['No GPS', 'No fix', '2D fix', '3D fix', 'DGPS', 'RTK float', 'RTK fixed'];
 const STATE_POLL_MS = 80, MAP_POLL_MS = 500, STALE_MS = 1000, LOST_MS = 4000;
@@ -631,6 +631,9 @@ function onState(s) {
     disarmGuard(guarded);
   }
   state = s; lastStateAt = performance.now(); everConnected = true;
+  if (Array.isArray(s.home) && s.home.length >= 2 && (s.home[0] !== HOME[0] || s.home[1] !== HOME[1])) {
+    HOME = [s.home[0], s.home[1]]; baseDirty = true;
+  }
   if (s.sim_time !== lastSim) { lastSim = s.sim_time; simFrozenSince = lastStateAt; }
   if (s.phase !== lastPhase) {
     lastPhase = s.phase;
@@ -948,7 +951,7 @@ function renderCamStatus() {
   if (stale) setText(empty, `No video for ${age.toFixed(0)} s`);
   const fps = camTimes.length < 2 ? 0 : (camTimes.length-1)*1000/Math.max(1,camTimes.at(-1)-camTimes[0]);
   const lag = displayLag == null ? '' : ` · ${displayLag} ms`;
-  $('camMeta').title = 'Displayed frames per second and local delay from ROS callback to canvas';
+  $('camMeta').title = 'Displayed frames per second and local delay from SHM frame to canvas';
   setText($('camMeta'), stale ? `${cam.width}×${cam.height}` : `${cam.width}×${cam.height} · ${fps.toFixed(0)} fps${lag}`);
 }
 

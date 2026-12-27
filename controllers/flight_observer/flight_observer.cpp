@@ -23,7 +23,6 @@
 #include <string>
 #include <vector>
 
-#ifdef IRONLARK_INPROC_PLUGIN
 #include <webots/inproc.h>
 struct WbMouseState {
   double u, v, x, y, z;
@@ -38,18 +37,11 @@ enum WbSimulationMode {
   WB_SUPERVISOR_SIMULATION_MODE_REAL_TIME = 1,
   WB_SUPERVISOR_SIMULATION_MODE_FAST = 2
 };
-#else
-#include <webots/keyboard.h>
-#include <webots/mouse.h>
-#include <webots/robot.h>
-#include <webots/supervisor.h>
-#endif
 
 #include "../../autonomy/json_mini.hpp"
 #include "../../sensing/shm_bus.hpp"
 #include "../../sensing/mavlink_crc.hpp"
 
-#ifdef IRONLARK_INPROC_PLUGIN
 namespace {
 static const WbInprocApi *g_inproc_api = nullptr;
 static void *g_inproc_robot = nullptr;
@@ -148,11 +140,6 @@ inline const double *wb_supervisor_node_get_position(WbNodeRef n) {
   static thread_local unsigned idx = 0;
   return g_inproc_api->sup_node_get_position(n, buf[idx++ & 3u]);
 }
-inline const double *wb_supervisor_node_get_orientation(WbNodeRef n) {
-  static thread_local double buf[4][9];
-  static thread_local unsigned idx = 0;
-  return g_inproc_api->sup_node_get_orientation(n, buf[idx++ & 3u]);
-}
 inline const double *wb_supervisor_node_get_pose(WbNodeRef n, WbNodeRef) {
   static thread_local double buf[4][16];
   static thread_local unsigned idx = 0;
@@ -199,7 +186,6 @@ inline bool wb_supervisor_movie_failed() {
   return g_inproc_api->sup_movie_get_status(g_inproc_robot) >= 3;
 }
 }  // namespace
-#endif
 
 namespace fs = std::filesystem;
 
@@ -378,17 +364,18 @@ void append_mat3(std::string &out, const Mat3 &R) {
   out.push_back(']');
 }
 
-void export_collision_geometry_json(const std::set<std::string> &skip_defs, std::string &out) {
-  std::string prims;
-  prims.reserve(1 << 18);
-  bool first_prim = true;
-  std::map<std::string, int> skipped;
+// Unified scene-graph collision primitive walker used by both world-obstacles.json export
+// and SmartCamera spring-arm AABB extraction.
+struct ScenePrim {
+  enum Kind { Box, Cylinder, Sphere } kind;
+  std::string owner;
+  Transform3 T;
+  Vec3 size{0.0, 0.0, 0.0};  // Box: (sx, sy, sz); Cylinder/Capsule: (radius, height, 0); Sphere: (radius, 0, 0)
+};
 
-  auto emit_prefix = [&]() {
-    if (!first_prim) prims.push_back(',');
-    first_prim = false;
-  };
-
+template <typename OnPrim, typename OnSkip = void (*)(const std::string &), typename OnExtra = void (*)(WbNodeRef)>
+void walk_world_primitives(const std::set<std::string> &skip_defs, OnPrim &&on_prim, OnSkip &&on_skip,
+                           OnExtra &&on_extra) {
   auto geom = [&](auto &self, WbNodeRef node, const Transform3 &T, const std::string &owner) -> void {
     if (!node) return;
     const char *kind_c = wb_supervisor_node_is_proto(node) ? wb_supervisor_node_get_base_type_name(node)
@@ -420,45 +407,20 @@ void export_collision_geometry_json(const std::set<std::string> &skip_defs, std:
       self(self, g ? wb_supervisor_field_get_sf_node(g) : nullptr, T, owner);
     } else if (kind == "Box") {
       WbFieldRef sf = get_node_field(node, "size");
-      const double *sz = wb_supervisor_field_get_sf_vec3f(sf);
-      emit_prefix();
-      prims += "{\"type\":\"box\",\"name\":";
-      ironlark::json::append_escaped(prims, owner);
-      prims += ",\"t\":";
-      append_vec3(prims, T.t);
-      prims += ",\"R\":";
-      append_mat3(prims, T.R);
-      prims += ",\"size\":";
-      append_vec3(prims, {sz[0], sz[1], sz[2]});
-      prims.push_back('}');
+      if (sf) {
+        const double *sz = wb_supervisor_field_get_sf_vec3f(sf);
+        on_prim(ScenePrim{ScenePrim::Box, owner, T, {sz[0], sz[1], sz[2]}});
+      }
     } else if (kind == "Cylinder" || kind == "Capsule") {
       double r = wb_supervisor_field_get_sf_float(get_node_field(node, "radius"));
       double h = wb_supervisor_field_get_sf_float(get_node_field(node, "height"));
       if (kind == "Capsule") h += 2.0 * r;
-      emit_prefix();
-      prims += "{\"type\":\"cyl\",\"name\":";
-      ironlark::json::append_escaped(prims, owner);
-      prims += ",\"t\":";
-      append_vec3(prims, T.t);
-      prims += ",\"R\":";
-      append_mat3(prims, T.R);
-      prims += ",\"radius\":";
-      append_double(prims, r);
-      prims += ",\"height\":";
-      append_double(prims, h);
-      prims.push_back('}');
+      on_prim(ScenePrim{ScenePrim::Cylinder, owner, T, {r, h, 0.0}});
     } else if (kind == "Sphere") {
       double r = wb_supervisor_field_get_sf_float(get_node_field(node, "radius"));
-      emit_prefix();
-      prims += "{\"type\":\"sphere\",\"name\":";
-      ironlark::json::append_escaped(prims, owner);
-      prims += ",\"t\":";
-      append_vec3(prims, T.t);
-      prims += ",\"radius\":";
-      append_double(prims, r);
-      prims.push_back('}');
+      on_prim(ScenePrim{ScenePrim::Sphere, owner, T, {r, 0.0, 0.0}});
     } else {
-      skipped[kind]++;
+      on_skip(kind);
     }
   };
 
@@ -466,6 +428,7 @@ void export_collision_geometry_json(const std::set<std::string> &skip_defs, std:
     if (!node) return;
     const char *def_c = wb_supervisor_node_get_def(node);
     if (def_c && *def_c && skip_defs.count(def_c)) return;
+    on_extra(node);
     const char *base_c = wb_supervisor_node_get_base_type_name(node);
     if (!base_c) return;
     std::string base(base_c);
@@ -497,11 +460,58 @@ void export_collision_geometry_json(const std::set<std::string> &skip_defs, std:
   };
 
   WbNodeRef root = wb_supervisor_node_get_root();
+  if (!root) return;
   WbFieldRef children = wb_supervisor_node_get_field(root, "children");
   int count = children ? wb_supervisor_field_get_count(children) : 0;
   Transform3 identity{{0.0, 0.0, 0.0}, kEye};
   for (int i = 0; i < count; ++i)
     walk(walk, wb_supervisor_field_get_mf_node(children, i), identity);
+}
+
+void export_collision_geometry_json(const std::set<std::string> &skip_defs, std::string &out) {
+  std::string prims;
+  prims.reserve(1 << 18);
+  bool first_prim = true;
+  std::map<std::string, int> skipped;
+
+  walk_world_primitives(
+      skip_defs,
+      [&](const ScenePrim &p) {
+        if (!first_prim) prims.push_back(',');
+        first_prim = false;
+        if (p.kind == ScenePrim::Box) {
+          prims += "{\"type\":\"box\",\"name\":";
+          ironlark::json::append_escaped(prims, p.owner);
+          prims += ",\"t\":";
+          append_vec3(prims, p.T.t);
+          prims += ",\"R\":";
+          append_mat3(prims, p.T.R);
+          prims += ",\"size\":";
+          append_vec3(prims, p.size);
+          prims.push_back('}');
+        } else if (p.kind == ScenePrim::Cylinder) {
+          prims += "{\"type\":\"cyl\",\"name\":";
+          ironlark::json::append_escaped(prims, p.owner);
+          prims += ",\"t\":";
+          append_vec3(prims, p.T.t);
+          prims += ",\"R\":";
+          append_mat3(prims, p.T.R);
+          prims += ",\"radius\":";
+          append_double(prims, p.size[0]);
+          prims += ",\"height\":";
+          append_double(prims, p.size[1]);
+          prims.push_back('}');
+        } else {
+          prims += "{\"type\":\"sphere\",\"name\":";
+          ironlark::json::append_escaped(prims, p.owner);
+          prims += ",\"t\":";
+          append_vec3(prims, p.T.t);
+          prims += ",\"radius\":";
+          append_double(prims, p.size[0]);
+          prims.push_back('}');
+        }
+      },
+      [&](const std::string &kind) { skipped[kind]++; }, [](WbNodeRef) {});
 
   out.clear();
   out.reserve(prims.size() + 256);
@@ -523,98 +533,33 @@ std::vector<Aabb> extract_obstacle_aabbs(double pad = 0.38) {
   static const std::set<std::string> ignore = {"ground", "home pad", "Ironlark", "flight evaluator"};
   static const std::array<const char *, 5> ignore_suffixes = {"_floor", "_apron", "_rim", "_lane", "_arch"};
   std::vector<Aabb> boxes;
-  WbNodeRef root = wb_supervisor_node_get_root();
-  if (!root) return boxes;
-
-  auto add_box = [&](const Vec3 &pos, const double rot[9], double sx, double sy, double sz) {
-    double hx = 0.5 * (std::abs(rot[0]) * sx + std::abs(rot[1]) * sy + std::abs(rot[2]) * sz) + pad;
-    double hy = 0.5 * (std::abs(rot[3]) * sx + std::abs(rot[4]) * sy + std::abs(rot[5]) * sz) + pad;
-    double hz = 0.5 * (std::abs(rot[6]) * sx + std::abs(rot[7]) * sy + std::abs(rot[8]) * sz) + pad;
-    boxes.push_back({pos[0] - hx, pos[0] + hx, pos[1] - hy, pos[1] + hy, pos[2] - hz, pos[2] + hz});
+  auto push_obb = [&](const Transform3 &T, double sx, double sy, double sz) {
+    double hx = 0.5 * (std::abs(T.R[0][0]) * sx + std::abs(T.R[0][1]) * sy + std::abs(T.R[0][2]) * sz) + pad;
+    double hy = 0.5 * (std::abs(T.R[1][0]) * sx + std::abs(T.R[1][1]) * sy + std::abs(T.R[1][2]) * sz) + pad;
+    double hz = 0.5 * (std::abs(T.R[2][0]) * sx + std::abs(T.R[2][1]) * sy + std::abs(T.R[2][2]) * sz) + pad;
+    boxes.push_back({T.t[0] - hx, T.t[0] + hx, T.t[1] - hy, T.t[1] + hy, T.t[2] - hz, T.t[2] + hz});
   };
-
-  auto add_pose_geom = [&](const Vec3 &pos, const double rot[9], WbNodeRef pnode) {
-    if (ends_with_any(part_name(pnode, ""), ignore_suffixes)) return;
-    WbFieldRef tf = wb_supervisor_node_get_field(pnode, "translation");
-    WbFieldRef rf = wb_supervisor_node_get_field(pnode, "rotation");
-    Vec3 lt{0.0, 0.0, 0.0};
-    if (tf) {
-      const double *v = wb_supervisor_field_get_sf_vec3f(tf);
-      lt = {v[0], v[1], v[2]};
-    }
-    Mat3 lR = rf ? axis_angle_matrix(wb_supervisor_field_get_sf_rotation(rf)) : kEye;
-    Transform3 pT{pos, {{{rot[0], rot[1], rot[2]}, {rot[3], rot[4], rot[5]}, {rot[6], rot[7], rot[8]}}}};
-    Transform3 wT = compose(pT, lt, lR);
-    double axes[9] = {wT.R[0][0], wT.R[0][1], wT.R[0][2], wT.R[1][0], wT.R[1][1],
-                      wT.R[1][2], wT.R[2][0], wT.R[2][1], wT.R[2][2]};
-    WbFieldRef pch = wb_supervisor_node_get_field(pnode, "children");
-    if (!pch || wb_supervisor_field_get_count(pch) == 0) return;
-    WbNodeRef geom = wb_supervisor_field_get_mf_node(pch, 0);
-    if (!geom) return;
-    const char *gtype_c = wb_supervisor_node_get_type_name(geom);
-    if (!gtype_c) return;
-    std::string gtype(gtype_c);
-    if (gtype == "Box") {
-      WbFieldRef sf = wb_supervisor_node_get_field(geom, "size");
-      if (sf) {
-        const double *s = wb_supervisor_field_get_sf_vec3f(sf);
-        add_box(wT.t, axes, s[0], s[1], s[2]);
-      }
-    } else if (gtype == "Cylinder") {
-      double d = 2.0 * wb_supervisor_field_get_sf_float(wb_supervisor_node_get_field(geom, "radius"));
-      double h = wb_supervisor_field_get_sf_float(wb_supervisor_node_get_field(geom, "height"));
-      add_box(wT.t, axes, d, d, h);
-    }
-  };
-
-  WbFieldRef children = wb_supervisor_node_get_field(root, "children");
-  int count = children ? wb_supervisor_field_get_count(children) : 0;
-  for (int i = 0; i < count; ++i) {
-    WbNodeRef node = wb_supervisor_field_get_mf_node(children, i);
-    if (!node) continue;
-    const char *ntype_c = wb_supervisor_node_get_type_name(node);
-    if (!ntype_c) continue;
-    std::string ntype(ntype_c);
-    if (ntype == "Pine" || ntype == "Oak" || ntype == "Cypress") {
-      const double *pos = wb_supervisor_node_get_position(node);
-      double r = (ntype == "Oak") ? 1.6 : 1.2;
-      boxes.push_back({pos[0] - r, pos[0] + r, pos[1] - r, pos[1] + r, pos[2], pos[2] + 9.0});
-      continue;
-    }
-    if (ntype != "Solid") continue;
-    WbFieldRef nf = wb_supervisor_node_get_field(node, "name");
-    std::string name = nf ? wb_supervisor_field_get_sf_string(nf) : "";
-    if (ignore.count(name) || ends_with_any(name, ignore_suffixes)) continue;
-    WbFieldRef bf = wb_supervisor_node_get_field(node, "boundingObject");
-    WbNodeRef bo = bf ? wb_supervisor_field_get_sf_node(bf) : nullptr;
-    if (!bo) continue;
-    const double *pos_p = wb_supervisor_node_get_position(node);
-    Vec3 pos{pos_p[0], pos_p[1], pos_p[2]};
-    const double *rot = wb_supervisor_node_get_orientation(node);
-    const char *btype_c = wb_supervisor_node_get_type_name(bo);
-    if (!btype_c) continue;
-    std::string btype(btype_c);
-    if (btype == "Box") {
-      WbFieldRef sf = wb_supervisor_node_get_field(bo, "size");
-      if (sf) {
-        const double *s = wb_supervisor_field_get_sf_vec3f(sf);
-        add_box(pos, rot, s[0], s[1], s[2]);
-      }
-    } else if (btype == "Cylinder") {
-      double d = 2.0 * wb_supervisor_field_get_sf_float(wb_supervisor_node_get_field(bo, "radius"));
-      double h = wb_supervisor_field_get_sf_float(wb_supervisor_node_get_field(bo, "height"));
-      add_box(pos, rot, d, d, h);
-    } else if (btype == "Pose") {
-      add_pose_geom(pos, rot, bo);
-    } else if (btype == "Group") {
-      WbFieldRef gch = wb_supervisor_node_get_field(bo, "children");
-      int gc = gch ? wb_supervisor_field_get_count(gch) : 0;
-      for (int j = 0; j < gc; ++j) {
-        WbNodeRef pnode = wb_supervisor_field_get_mf_node(gch, j);
-        if (pnode && std::strcmp(wb_supervisor_node_get_type_name(pnode), "Pose") == 0) add_pose_geom(pos, rot, pnode);
-      }
-    }
-  }
+  walk_world_primitives(
+      {"IRONLARK_DRONE"},
+      [&](const ScenePrim &p) {
+        if (ignore.count(p.owner) || ends_with_any(p.owner, ignore_suffixes)) return;
+        if (p.kind == ScenePrim::Box)
+          push_obb(p.T, p.size[0], p.size[1], p.size[2]);
+        else if (p.kind == ScenePrim::Cylinder)
+          push_obb(p.T, 2.0 * p.size[0], 2.0 * p.size[0], p.size[1]);
+        else
+          push_obb(p.T, 2.0 * p.size[0], 2.0 * p.size[0], 2.0 * p.size[0]);
+      },
+      [](const std::string &) {},
+      [&](WbNodeRef node) {
+        const char *t = wb_supervisor_node_get_type_name(node);
+        if (!t) return;
+        if (std::strcmp(t, "Pine") == 0 || std::strcmp(t, "Oak") == 0 || std::strcmp(t, "Cypress") == 0) {
+          const double *pos = wb_supervisor_node_get_position(node);
+          double r = (std::strcmp(t, "Oak") == 0) ? 1.6 : 1.2;
+          boxes.push_back({pos[0] - r, pos[0] + r, pos[1] - r, pos[1] + r, pos[2], pos[2] + 9.0});
+        }
+      });
   return boxes;
 }
 
@@ -1563,8 +1508,6 @@ private:
 
 }  // namespace
 
-#ifdef IRONLARK_INPROC_PLUGIN
-
 extern "C" {
 
 __attribute__((visibility("default"))) void *wb_inproc_create(const WbInprocApi *api, void *robot) {
@@ -1592,20 +1535,3 @@ __attribute__((visibility("default"))) void wb_inproc_destroy(void *ctx) {
 }
 
 }  // extern "C"
-
-#else
-
-int main() {
-  wb_robot_init();
-  ObserverRunner runner;
-  if (!runner.init()) {
-    wb_robot_cleanup();
-    return 1;
-  }
-  while (wb_robot_step(runner.cur_step_ms()) != -1)
-    runner.step();
-  wb_robot_cleanup();
-  return 0;
-}
-
-#endif

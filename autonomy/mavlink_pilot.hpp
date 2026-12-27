@@ -455,9 +455,8 @@ public:
       ssize_t ign = ::read(wake_fd_, &drain, sizeof(drain));
       (void)ign;
     }
-    buf_.clear();
-    buf_head_ = 0;
-    buf_.reserve(32768);
+    rx_head_ = 0;
+    rx_tail_ = 0;
     return true;
   }
 
@@ -560,21 +559,18 @@ private:
         // Still try recv to drain buffered bytes before reporting EOF
       }
     }
-    uint8_t tmp[16384];
-    ssize_t n = ::recv(fd_, tmp, sizeof(tmp), 0);
+    if (rx_head_ == rx_tail_) {
+      rx_head_ = rx_tail_ = 0;
+    } else if (rx_head_ > 0 && sizeof(rx_) - rx_tail_ < 1024) {
+      size_t rem = rx_tail_ - rx_head_;
+      std::memmove(rx_, rx_ + rx_head_, rem);
+      rx_head_ = 0;
+      rx_tail_ = rem;
+    }
+    if (rx_tail_ >= sizeof(rx_)) return -1;
+    ssize_t n = ::recv(fd_, rx_ + rx_tail_, sizeof(rx_) - rx_tail_, 0);
     if (n > 0) {
-      if (buf_head_ > 0) {
-        if (buf_head_ == buf_.size()) {
-          buf_.clear();
-          buf_head_ = 0;
-        } else if (buf_head_ >= 4096) {
-          size_t rem = buf_.size() - buf_head_;
-          std::memmove(buf_.data(), buf_.data() + buf_head_, rem);
-          buf_.resize(rem);
-          buf_head_ = 0;
-        }
-      }
-      buf_.insert(buf_.end(), tmp, tmp + n);
+      rx_tail_ += static_cast<size_t>(n);
       return 1;
     }
     if (n == 0) return -1;
@@ -642,18 +638,17 @@ private:
   }
 
   bool parse_one(MavMsg &out) {
-    size_t pos = buf_head_;
-    const size_t n = buf_.size();
+    size_t pos = rx_head_;
+    const size_t n = rx_tail_;
     auto advance_head = [&](size_t next_pos) {
-      if (next_pos >= buf_.size()) {
-        buf_.clear();
-        buf_head_ = 0;
+      if (next_pos >= rx_tail_) {
+        rx_head_ = rx_tail_ = 0;
       } else {
-        buf_head_ = next_pos;
+        rx_head_ = next_pos;
       }
     };
     while (pos < n) {
-      uint8_t stx = buf_[pos];
+      uint8_t stx = rx_[pos];
       if (stx != 0xFE && stx != 0xFD) {
         ++pos;
         continue;
@@ -661,10 +656,10 @@ private:
       const bool v2 = (stx == 0xFD);
       const size_t min_len = v2 ? 12 : 8;
       if (n - pos < min_len) break;
-      const uint8_t plen = buf_[pos + 1];
+      const uint8_t plen = rx_[pos + 1];
       size_t sig_len = 0;
       if (v2) {
-        const uint8_t incompat = buf_[pos + 2];
+        const uint8_t incompat = rx_[pos + 2];
         if ((incompat & ~0x01u) != 0) {
           ++pos;
           continue;
@@ -673,28 +668,28 @@ private:
       }
       const size_t total = min_len + plen + sig_len;
       if (n - pos < total) break;
-      const uint8_t src_sys = buf_[pos + (v2 ? 5 : 3)];
-      const uint8_t src_comp = buf_[pos + (v2 ? 6 : 4)];
+      const uint8_t src_sys = rx_[pos + (v2 ? 5 : 3)];
+      const uint8_t src_comp = rx_[pos + (v2 ? 6 : 4)];
       const uint32_t msgid =
-          v2 ? (buf_[pos + 7] | (static_cast<uint32_t>(buf_[pos + 8]) << 8) | (static_cast<uint32_t>(buf_[pos + 9]) << 16))
-             : static_cast<uint32_t>(buf_[pos + 5]);
+          v2 ? (rx_[pos + 7] | (static_cast<uint32_t>(rx_[pos + 8]) << 8) | (static_cast<uint32_t>(rx_[pos + 9]) << 16))
+             : static_cast<uint32_t>(rx_[pos + 5]);
       const size_t payload_off = v2 ? 10 : 6;
       const uint16_t wire_crc =
-          static_cast<uint16_t>(buf_[pos + payload_off + plen] | (buf_[pos + payload_off + plen + 1] << 8));
+          static_cast<uint16_t>(rx_[pos + payload_off + plen] | (rx_[pos + payload_off + plen + 1] << 8));
       const int ce = crc_extra_for(msgid);
       if (ce >= 0) {
-        if (crc16_x25(&buf_[pos + 1], (payload_off - 1) + plen, static_cast<uint8_t>(ce)) != wire_crc) {
+        if (crc16_x25(&rx_[pos + 1], (payload_off - 1) + plen, static_cast<uint8_t>(ce)) != wire_crc) {
           ++pos;
           continue;
         }
-        bool ok = decode_known(msgid, src_sys, src_comp, &buf_[pos + payload_off], plen, out);
+        bool ok = decode_known(msgid, src_sys, src_comp, &rx_[pos + payload_off], plen, out);
         pos += total;
         if (ok) {
           advance_head(pos);
           return true;
         }
       } else {
-        if (pos + total < n && buf_[pos + total] != 0xFE && buf_[pos + total] != 0xFD) {
+        if (pos + total < n && rx_[pos + total] != 0xFE && rx_[pos + total] != 0xFD) {
           ++pos;
           continue;
         }
@@ -711,8 +706,9 @@ private:
   std::atomic<bool> stop_{false};
   std::atomic<bool> open_{false};
   uint8_t seq_ = 0;
-  std::vector<uint8_t> buf_;
-  size_t buf_head_ = 0;
+  uint8_t rx_[16384]{};
+  size_t rx_head_ = 0;
+  size_t rx_tail_ = 0;
 };
 
 struct EventEntry {

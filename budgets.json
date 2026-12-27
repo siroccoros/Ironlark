@@ -14,8 +14,8 @@
     "occ_slice2d_count": 0,
     "occ_update_bytes": 0,
     "occ_update_count": 0,
-    "traj_build_bytes": 87552,
-    "traj_build_count": 14
+    "traj_build_bytes": 74000,
+    "traj_build_count": 3
   },
   "bench": {
     "astar_shortcut_us": 54.9,
@@ -36,14 +36,6 @@
       "rela_dyn_bytes": 1424,
       "text_bytes": 412518
     },
-    "controllers/flight_bridge/flight_bridge": {
-      "dt_needed_count": 5,
-      "eh_frame_bytes": 5928,
-      "exported_dynsyms": 1,
-      "file_bytes": 70328,
-      "rela_dyn_bytes": 360,
-      "text_bytes": 44988
-    },
     "controllers/flight_bridge/flight_bridge.wbplugin.so": {
       "dt_needed_count": 4,
       "eh_frame_bytes": 5872,
@@ -51,14 +43,6 @@
       "file_bytes": 68192,
       "rela_dyn_bytes": 336,
       "text_bytes": 45836
-    },
-    "controllers/flight_observer/flight_observer": {
-      "dt_needed_count": 5,
-      "eh_frame_bytes": 9236,
-      "exported_dynsyms": 1,
-      "file_bytes": 116408,
-      "rela_dyn_bytes": 336,
-      "text_bytes": 83787
     },
     "controllers/flight_observer/flight_observer.wbplugin.so": {
       "dt_needed_count": 5,

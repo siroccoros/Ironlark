@@ -416,17 +416,8 @@ public:
     double yaw = ironlark::kernels::quaternion_to_euler(ironlark::kernels::matrix_to_quaternion(snap.R))[2];
     double spd = ironlark::kernels::v3_norm(snap.v);
 
-    double now_m = ironlark::mav::monotonic_sec();
-    double vol = 0.0;
-    {
-      std::lock_guard<std::mutex> lk(vol_mu_);
-      if (now_m - vol_cache_t_ >= 1.0) {
-        Bounds3D all_b{-41.0, 41.0, -41.0, 41.0, 1.0, 3.5};
-        vol_cache_val_ = std::round(perception_.map_free_volume_m3(all_b) * 10.0) / 10.0;
-        vol_cache_t_ = now_m;
-      }
-      vol = vol_cache_val_;
-    }
+    Bounds3D all_b{-41.0, 41.0, -41.0, 41.0, 1.0, 3.5};
+    double vol = std::round(perception_.map_free_volume_m3(all_b) * 10.0) / 10.0;
 
     std::string phase;
     std::vector<Vec3> path_s, fr_s;
@@ -460,6 +451,10 @@ public:
     ironlark::json::append_num(out, p[1], 2);
     out += ',';
     ironlark::json::append_num(out, p[2], 2);
+    out += "],\"home\":[";
+    ironlark::json::append_num(out, brief_.home[0], 2);
+    out += ',';
+    ironlark::json::append_num(out, brief_.home[1], 2);
     out += "],\"speed\":";
     ironlark::json::append_num(out, spd, 2);
     out += ",\"yaw\":";
@@ -546,23 +541,30 @@ public:
     return out;
   }
 
-  std::pair<std::string, std::string> gcs_map_json_and_etag() {
-    double now_m = ironlark::mav::monotonic_sec();
-    std::lock_guard<std::mutex> lk(map_cache_mu_);
-    if (map_cache_body_.empty() || now_m - map_cache_t_ >= 0.85) {
-      int nx = 0, ny = 0;
-      Vec3 origin{};
-      double res = 0.5;
-      perception_.map_slice_2d(1.1, 3.2, nx, ny, origin, res, map_slice_cells_);
-      map_cache_body_ = ironlark::gcs::encode_map_slice_json(nx, ny, origin, res, map_slice_cells_);
-      uint32_t crc =
-          ironlark::gcs::crc32_ieee(reinterpret_cast<const uint8_t *>(map_cache_body_.data()), map_cache_body_.size());
-      char et[16];
-      std::snprintf(et, sizeof(et), "\"%08x\"", crc);
-      map_cache_etag_ = et;
-      map_cache_t_ = now_m;
+  bool gcs_map_response(std::string_view if_none_match, std::string &body_out, std::string &etag_out) {
+    const uint64_t gen = perception_.map_generation();
+    std::lock_guard<std::mutex> lk(map_view_mu_);
+    if (!map_etag_.empty() && gen == map_gen_) {
+      etag_out = map_etag_;
+      if (!if_none_match.empty() && if_none_match == map_etag_) return false;
+      body_out = map_body_;
+      return true;
     }
-    return {map_cache_body_, map_cache_etag_};
+    int nx = 0, ny = 0;
+    Vec3 origin{};
+    double res = 0.5;
+    perception_.map_slice_2d(1.1, 3.2, nx, ny, origin, res, map_slice_cells_);
+    map_body_ = ironlark::gcs::encode_map_slice_json(nx, ny, origin, res, map_slice_cells_);
+    uint32_t crc =
+        ironlark::gcs::crc32_ieee(reinterpret_cast<const uint8_t *>(map_body_.data()), map_body_.size());
+    char et[16];
+    std::snprintf(et, sizeof(et), "\"%08x\"", crc);
+    map_etag_ = et;
+    map_gen_ = gen;
+    etag_out = map_etag_;
+    if (!if_none_match.empty() && if_none_match == map_etag_) return false;
+    body_out = map_body_;
+    return true;
   }
 
   void ensure_airborne(double altitude = 2.2) {
@@ -1475,15 +1477,11 @@ private:
   std::vector<Vec3> active_frontiers_;
   std::optional<Bounds3D> active_explore_box_;
 
-  std::mutex vol_mu_;
-  double vol_cache_t_ = 0.0;
-  double vol_cache_val_ = 0.0;
-
-  std::mutex map_cache_mu_;
-  double map_cache_t_ = 0.0;
+  std::mutex map_view_mu_;
+  uint64_t map_gen_ = UINT64_MAX;
   std::vector<uint8_t> map_slice_cells_;
-  std::string map_cache_body_;
-  std::string map_cache_etag_;
+  std::string map_body_;
+  std::string map_etag_;
 
   std::atomic<int> frontiers_visited_{0};
   double free_volume_m3_ = 0.0;
@@ -1562,7 +1560,9 @@ int main(int argc, char **argv) {
       std::string html = read_file_bytes(find_gcs_html());
       ironlark::gcs::GcsCallbacks cbs;
       cbs.state_json = [&] { return exec_mgr.gcs_state_json(); };
-      cbs.map_json_and_etag = [&] { return exec_mgr.gcs_map_json_and_etag(); };
+      cbs.map_response = [&](std::string_view inm, std::string &body, std::string &etag) {
+        return exec_mgr.gcs_map_response(inm, body, etag);
+      };
       cbs.camera_frame = [&](uint64_t after, ironlark::nav::CameraFrame &f) {
         return perception.gcs_camera_frame(after, f);
       };

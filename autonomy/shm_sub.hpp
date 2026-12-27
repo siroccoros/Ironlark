@@ -162,7 +162,7 @@ public:
     out_seq = lidar_seq_;
     out_stamp = lidar_stamp_;
     out_recv_lag = lidar_recv_lag_;
-    out_pts.assign(lidar_pts_.begin(), lidar_pts_.begin() + static_cast<size_t>(lidar_count_) * 3);
+    out_pts.swap(lidar_pts_);
     return lidar_count_;
   }
 

@@ -1,27 +1,14 @@
 // Native C++20 ArduPilot SITL lockstep bridge + lock-free /dev/shm sensor publisher for Ironlark.
-// Compiles both as a zero-fork in-process Webots plugin (flight_bridge.wbplugin.so, -DIRONLARK_INPROC_PLUGIN)
-// and as a standalone Webots controller executable (flight_bridge).
+// Zero-fork in-process ironlark-webots plugin (flight_bridge.wbplugin.so, ABI v2).
 // Zero TCP copies, zero DDS/ROS middleware, zero background sender threads, zero hot-path allocations.
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
-
-#ifdef IRONLARK_INPROC_PLUGIN
-#include <dlfcn.h>
 #include <webots/inproc.h>
-#else
-#include <webots/accelerometer.h>
-#include <webots/camera.h>
-#include <webots/gps.h>
-#include <webots/gyro.h>
-#include <webots/inertial_unit.h>
-#include <webots/lidar.h>
-#include <webots/motor.h>
-#include <webots/robot.h>
-#endif
 
 #include <chrono>
 #include <cmath>
@@ -60,7 +47,6 @@ double monotonic_seconds() {
   return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
-#ifdef IRONLARK_INPROC_PLUGIN
 struct WbOps {
   const WbInprocApi *api;
   void *robot;
@@ -69,12 +55,7 @@ struct WbOps {
   double get_time() const { return api->get_time(robot); }
   bool should_stop() const { return api->should_stop(robot) != 0; }
   WbDeviceTag get_device(const char *name) const { return api->get_device(robot, name); }
-  void accel_enable(WbDeviceTag t, int ms) const { api->device_enable(robot, t, ms); }
-  void gyro_enable(WbDeviceTag t, int ms) const { api->device_enable(robot, t, ms); }
-  void imu_enable(WbDeviceTag t, int ms) const { api->device_enable(robot, t, ms); }
-  void gps_enable(WbDeviceTag t, int ms) const { api->device_enable(robot, t, ms); }
-  void lidar_enable(WbDeviceTag t, int ms) const { api->device_enable(robot, t, ms); }
-  void camera_enable(WbDeviceTag t, int ms) const { api->device_enable(robot, t, ms); }
+  void enable(WbDeviceTag t, int ms) const { api->device_enable(robot, t, ms); }
   const double *accel_values(WbDeviceTag t) const { return api->accel_get_values(robot, t); }
   const double *gyro_values(WbDeviceTag t) const { return api->gyro_get_values(robot, t); }
   const double *imu_quat(WbDeviceTag t, double buf[4]) const { return api->imu_get_quaternion(robot, t, buf); }
@@ -114,47 +95,6 @@ struct WbOps {
     return fs::current_path();
   }
 };
-#else
-struct WbOps {
-  double get_basic_time_step() const { return wb_robot_get_basic_time_step(); }
-  double get_time() const { return wb_robot_get_time(); }
-  bool should_stop() const { return false; }
-  WbDeviceTag get_device(const char *name) const { return wb_robot_get_device(name); }
-  void accel_enable(WbDeviceTag t, int ms) const { wb_accelerometer_enable(t, ms); }
-  void gyro_enable(WbDeviceTag t, int ms) const { wb_gyro_enable(t, ms); }
-  void imu_enable(WbDeviceTag t, int ms) const { wb_inertial_unit_enable(t, ms); }
-  void gps_enable(WbDeviceTag t, int ms) const { wb_gps_enable(t, ms); }
-  void lidar_enable(WbDeviceTag t, int ms) const { wb_lidar_enable(t, ms); }
-  void camera_enable(WbDeviceTag t, int ms) const { wb_camera_enable(t, ms); }
-  const double *accel_values(WbDeviceTag t) const { return wb_accelerometer_get_values(t); }
-  const double *gyro_values(WbDeviceTag t) const { return wb_gyro_get_values(t); }
-  const double *imu_quat(WbDeviceTag t, double[4]) const { return wb_inertial_unit_get_quaternion(t); }
-  const double *imu_rpy(WbDeviceTag t, double[3]) const { return wb_inertial_unit_get_roll_pitch_yaw(t); }
-  const double *gps_values(WbDeviceTag t) const { return wb_gps_get_values(t); }
-  const double *gps_speed(WbDeviceTag t) const { return wb_gps_get_speed_vector(t); }
-  void lidar_enable_pc(WbDeviceTag t) const { wb_lidar_enable_point_cloud(t); }
-  int lidar_horiz_res(WbDeviceTag t) const { return wb_lidar_get_horizontal_resolution(t); }
-  int lidar_num_points(WbDeviceTag t) const { return wb_lidar_get_number_of_points(t); }
-  const WbLidarPoint *lidar_point_cloud(WbDeviceTag t) const { return wb_lidar_get_point_cloud(t); }
-  int camera_width(WbDeviceTag t) const { return wb_camera_get_width(t); }
-  int camera_height(WbDeviceTag t) const { return wb_camera_get_height(t); }
-  const unsigned char *camera_image(WbDeviceTag t) const { return wb_camera_get_image(t); }
-  void motor_set_position(WbDeviceTag t, double p) const { wb_motor_set_position(t, p); }
-  void motor_set_velocity(WbDeviceTag t, double v) const { wb_motor_set_velocity(t, v); }
-  double motor_max_velocity(WbDeviceTag t) const { return wb_motor_get_max_velocity(t); }
-
-  fs::path resolve_project_root() const {
-    char buf[4096];
-    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n > 0) {
-      buf[n] = '\0';
-      fs::path p = fs::path(buf).parent_path().parent_path().parent_path();
-      if (fs::is_regular_file(p / "config/sensors.json")) return p;
-    }
-    return fs::current_path();
-  }
-};
-#endif
 
 void axis_angle_to_quat(const ironlark::json::Value &rot, double q[4]) {
   double x = rot[0].num_or(0.0);
@@ -221,14 +161,14 @@ public:
     imu_accel_ = wb_.get_device((imu_name + " accelerometer").c_str());
     imu_gyro_ = wb_.get_device((imu_name + " gyro").c_str());
     imu_att_ = wb_.get_device((imu_name + " inertial unit").c_str());
-    wb_.accel_enable(imu_accel_, imu_period_);
-    wb_.gyro_enable(imu_gyro_, imu_period_);
-    wb_.imu_enable(imu_att_, imu_period_);
+    wb_.enable(imu_accel_, imu_period_);
+    wb_.enable(imu_gyro_, imu_period_);
+    wb_.enable(imu_att_, imu_period_);
 
     lidar_period_ = period_of(lidar["rate_hz"].num_or(10.0));
     lidar_layers_ = lidar["layers"].int_or(32);
     lidar_ = wb_.get_device(lidar["name"].str_or().c_str());
-    wb_.lidar_enable(lidar_, lidar_period_);
+    wb_.enable(lidar_, lidar_period_);
     wb_.lidar_enable_pc(lidar_);
     lidar_horiz_res_ = wb_.lidar_horiz_res(lidar_);
 
@@ -236,7 +176,7 @@ public:
     camera_period_ = period_of(camera["rate_hz"].num_or(20.0));
     camera_ = wb_.get_device(camera["name"].str_or().c_str());
     if (camera_enabled_) {
-      wb_.camera_enable(camera_, camera_period_);
+      wb_.enable(camera_, camera_period_);
     }
     cam_width_ = wb_.camera_width(camera_);
     cam_height_ = wb_.camera_height(camera_);
@@ -418,24 +358,9 @@ private:
       std::fputs("null", f);
     std::fprintf(f, ",\n  \"dropped\": %llu,\n  \"failure\": ", static_cast<unsigned long long>(dropped_));
     if (failure_) {
-      std::fputc('"', f);
-      for (unsigned char c : *failure_) {
-        if (c == '"' || c == '\\') {
-          std::fputc('\\', f);
-          std::fputc(c, f);
-        } else if (c == '\n') {
-          std::fputs("\\n", f);
-        } else if (c == '\r') {
-          std::fputs("\\r", f);
-        } else if (c == '\t') {
-          std::fputs("\\t", f);
-        } else if (c < 0x20) {
-          std::fprintf(f, "\\u%04x", c);
-        } else {
-          std::fputc(c, f);
-        }
-      }
-      std::fputc('"', f);
+      std::string esc;
+      ironlark::json::append_escaped(esc, *failure_);
+      std::fwrite(esc.data(), 1, esc.size(), f);
     } else {
       std::fputs("null", f);
     }
@@ -479,10 +404,10 @@ public:
     imu_ = wb_.get_device("inertial unit");
     gyro_ = wb_.get_device("gyro");
     gps_ = wb_.get_device("gps");
-    wb_.accel_enable(accel_, timestep_);
-    wb_.imu_enable(imu_, timestep_);
-    wb_.gyro_enable(gyro_, timestep_);
-    wb_.gps_enable(gps_, timestep_);
+    wb_.enable(accel_, timestep_);
+    wb_.enable(imu_, timestep_);
+    wb_.enable(gyro_, timestep_);
+    wb_.enable(gps_, timestep_);
 
     // Iris unidirectional motors
     const char *motor_names[4] = {"m1_motor", "m2_motor", "m3_motor", "m4_motor"};
@@ -501,8 +426,8 @@ public:
 
     // Bind UDP 0.0.0.0:(9002 + 10*inst) for ArduPilot SITL lockstep, reply to 127.0.0.1:(9003 + 10*inst)
     const char *inst_env = std::getenv("IRONLARK_INSTANCE");
-    const int inst = (inst_env && *inst_env) ? std::max(0, std::atoi(inst_env)) : 0;
-    const int kPort = 9002 + 10 * inst;
+    inst_ = (inst_env && *inst_env) ? std::max(0, std::atoi(inst_env)) : 0;
+    const int kPort = 9002 + 10 * inst_;
     sock_ = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (sock_ < 0) {
       throw std::runtime_error("socket() failed");
@@ -525,7 +450,7 @@ public:
     sitl_addr_.sin_port = htons(static_cast<uint16_t>(kPort + 1));
     ::inet_pton(AF_INET, "127.0.0.1", &sitl_addr_.sin_addr);
 
-    std::printf("Listening for ardupilot SITL (I%d) at 127.0.0.1:%d\n", inst, kPort);
+    std::printf("Listening for ardupilot SITL (I%d) at 127.0.0.1:%d\n", inst_, kPort);
     std::fflush(stdout);
   }
 
@@ -575,7 +500,7 @@ public:
         return timestep_;
       }
       sitl_connected_ = true;
-      std::printf("Connected to ardupilot SITL (I0)\n");
+      std::printf("Connected to ardupilot SITL (I%d)\n", inst_);
       std::fflush(stdout);
     }
 
@@ -626,13 +551,12 @@ private:
   double caps_[4]{0.0, 0.0, 0.0, 0.0};
   std::unique_ptr<ShmSensorStream> sensors_;
   int sock_ = -1;
+  int inst_ = 0;
   struct sockaddr_in sitl_addr_{};
   bool sitl_connected_ = false;
 };
 
 }  // namespace
-
-#ifdef IRONLARK_INPROC_PLUGIN
 
 extern "C" {
 
@@ -661,28 +585,3 @@ __attribute__((visibility("default"))) void wb_inproc_destroy(void *ctx) {
 }
 
 }  // extern "C"
-
-#else
-
-int main() {
-  wb_robot_init();
-  try {
-    FlightBridge bridge(WbOps{});
-    const int dt = bridge.timestep();
-    for (;;) {
-      if (wb_robot_step_begin(dt) == -1) break;
-      if (wb_robot_step_end() == -1) break;
-      if (bridge.step_once() < 0) break;
-    }
-  } catch (const std::exception &e) {
-    std::fprintf(stderr, "flight_bridge error: %s\n", e.what());
-    wb_robot_cleanup();
-    return 1;
-  }
-  std::printf("Lost connection to Webots (I0)\n");
-  std::fflush(stdout);
-  wb_robot_cleanup();
-  return 0;
-}
-
-#endif
