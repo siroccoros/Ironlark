@@ -298,8 +298,7 @@ inline Vec3 chord_tangent_at(const std::vector<Vec3> &P, const std::vector<doubl
 }
 
 // Evaluates the C2 cubic B-spline into g. When view != nullptr, checks collision
-// directly on raw spline points P_all before tangents/curvature/resampling, returning
-// true if clear (false with hit_pt set on collision).
+// on the resampled geometry g.P, returning true if clear (false with hit_pt set on collision).
 inline bool geometry_into(const std::vector<Vec3> &ctrl, Geometry &g, const MapView *view = nullptr,
                           bool allow_unknown = true, Vec3 *hit_pt = nullptr) {
   if (ctrl.empty()) {
@@ -366,14 +365,6 @@ inline bool geometry_into(const std::vector<Vec3> &ctrl, Geometry &g, const MapV
   P_all.push_back(ctrl.back());
   D1_all.push_back({0.0, 0.0, 0.0});
   D2_all.push_back({0.0, 0.0, 0.0});
-
-  if (view != nullptr) {
-    int hit = first_collision(*view, P_all, allow_unknown);
-    if (hit >= 0) {
-      if (hit_pt) *hit_pt = P_all[static_cast<size_t>(hit)];
-      return false;
-    }
-  }
 
   auto &P = sc.P;
   auto &D1 = sc.D1;
